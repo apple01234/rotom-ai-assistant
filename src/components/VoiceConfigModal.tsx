@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, Loader2, Radio, Sliders, X } from "lucide-react";
+import { useRef, useState } from "react";
+import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, Loader2, Lock, Play, Radio, Sliders, Square, X } from "lucide-react";
 
 export type PersonaStyle = "classic" | "tech" | "cute";
 export type EmotionKey = "happy" | "playful" | "curious" | "alert";
@@ -38,25 +38,25 @@ const EMOTION_SLOTS: Array<{ key: EmotionKey; label: string; samplePath: string;
     key: "happy",
     label: "신남 (happy / proud)",
     samplePath: "gpt-sovits/ref/rotom_ko_happy.wav",
-    samplePrompt: "와아! 기분 최고다로토!",
-  },
-  {
-    key: "playful",
-    label: "장난 (playful)",
-    samplePath: "gpt-sovits/ref/rotom_ko_playful.wav",
-    samplePrompt: "히히, 내 전기 장난 한 번 볼래로토?",
+    samplePrompt: "자, 얘들아, 이번 포켓 문제는 바로 내가 낼 거다로토!",
   },
   {
     key: "curious",
     label: "집중·호기심 (curious / thinking)",
     samplePath: "gpt-sovits/ref/rotom_ko_curious.wav",
-    samplePrompt: "음? 그건 어떤 원리인지 궁금하다로토!",
+    samplePrompt: "오늘 이야기에서 나랑 싸우는 상대는 누굴까로토?",
+  },
+  {
+    key: "playful",
+    label: "장난 (playful)",
+    samplePath: "gpt-sovits/ref/rotom_ko_playful.wav",
+    samplePrompt: "지우, 키아웨, 나몰빼미, 피카츄. 정답은 마지막에 알려 줄게로토!",
   },
   {
     key: "alert",
     label: "충격·긴급 (alert)",
     samplePath: "gpt-sovits/ref/rotom_ko_alert.wav",
-    samplePrompt: "찌릿! 지금 당장 확인해 보라로토!",
+    samplePrompt: "난 잘못한 거 없다로토! 두 번째 시즌 제6화, 인어 목걸이 사건에선",
   },
 ];
 
@@ -70,8 +70,31 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
   );
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [playingRef, setPlayingRef] = useState(false);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const togglePlayRef = () => {
+    if (playingRef && previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current = null;
+      setPlayingRef(false);
+      return;
+    }
+    const audio = new Audio("/rotom-ref-voice.wav");
+    previewAudioRef.current = audio;
+    setPlayingRef(true);
+    audio.onended = () => {
+      previewAudioRef.current = null;
+      setPlayingRef(false);
+    };
+    audio.onerror = () => {
+      previewAudioRef.current = null;
+      setPlayingRef(false);
+    };
+    audio.play().catch(() => setPlayingRef(false));
+  };
 
   const updateEmotionRef = (key: EmotionKey, field: keyof EmotionRef, value: string) => {
     setDraft(prev => {
@@ -160,6 +183,27 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
         </div>
 
         <form onSubmit={handleSave} className="p-5 space-y-4 max-h-[82vh] overflow-y-auto text-sm" style={{ wordBreak: "keep-all" }}>
+          {/* Pinned Rotom Reference Voice Banner */}
+          <div className="rounded-md border border-orange-400/45 bg-orange-500/10 px-3.5 py-3 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-orange-200">
+                <Lock className="w-3.5 h-3.5 shrink-0" />
+                <span>고정 로토무 TTS 목소리 등록됨</span>
+              </div>
+              <p className="text-[11px] text-orange-100/80 mt-0.5 truncate">
+                rotom_ko_ref.wav (6.9초 · 32kHz 모노 + 감정별 4종 클립 포함)
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={togglePlayRef}
+              className="shrink-0 px-3 py-1.5 rounded border border-orange-300/60 bg-orange-500/20 hover:bg-orange-500/35 text-orange-50 text-xs flex items-center gap-1.5 cursor-pointer"
+            >
+              {playingRef ? <Square className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+              <span>{playingRef ? "정지" : "원본 듣기"}</span>
+            </button>
+          </div>
+
           {/* Persona Style */}
           <div>
             <label className="block text-xs font-semibold text-cyan-200 mb-2">1. 로토무 말투 스타일</label>
