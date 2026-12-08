@@ -33,6 +33,7 @@ const POKE_LINES = [
 ];
 
 const DEFAULT_VOICE_CONFIG: VoiceConfig = {
+  personaStyle: "classic",
   sttEngine: "server",
   ttsEngine: "gemini",
   gptSovitsUrl: "http://127.0.0.1:9880",
@@ -40,6 +41,7 @@ const DEFAULT_VOICE_CONFIG: VoiceConfig = {
   promptText: "안녕하다로토! 네 컴퓨터에 이식된 로토무 시스템이다로토!",
   speedFactor: 1.08,
   fallbackToGemini: true,
+  emotionRefs: {},
 };
 
 export default function Home() {
@@ -228,7 +230,7 @@ export default function Home() {
   }, []);
 
   const speakReply = useCallback(
-    async (text: string) => {
+    async (text: string, replyMood: RotomMood = "happy") => {
       if (!voiceEnabled || !text.trim()) {
         setStatus("idle");
         setPipelineStage("idle");
@@ -242,7 +244,7 @@ export default function Home() {
         const res = await fetch("/api/rotom/tts", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ text: text.slice(0, 450) }),
+          body: JSON.stringify({ text: text.slice(0, 450), mood: replyMood }),
         });
         if (!res.ok) {
           speakBrowserFallback(text);
@@ -350,6 +352,7 @@ export default function Home() {
         const decoder = new TextDecoder();
         let buffer = "";
         let assembled = "";
+        let replyMood: RotomMood = "happy";
 
         while (true) {
           const { done, value } = await reader.read();
@@ -365,7 +368,10 @@ export default function Home() {
             try {
               const evt = JSON.parse(raw) as { mood?: RotomMood; delta?: string; done?: boolean; error?: string };
               if (evt.error) throw new Error(evt.error);
-              if (evt.mood) setMood(evt.mood);
+              if (evt.mood) {
+                replyMood = evt.mood;
+                setMood(evt.mood);
+              }
               if (evt.delta) {
                 assembled += evt.delta;
                 setSubtitle(assembled);
@@ -381,7 +387,7 @@ export default function Home() {
         setPipelineMetrics(prev => ({ ...prev, llmMs: llmElapsed }));
 
         if (assembled.trim()) {
-          await speakReply(assembled.trim());
+          await speakReply(assembled.trim(), replyMood);
         } else {
           setStatus("idle");
           setPipelineStage("idle");

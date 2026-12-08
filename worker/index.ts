@@ -12,7 +12,16 @@ const ROTOM_TTS_MODEL = "gemini-3.8-flash-tts";
 const ROTOM_STT_MODEL = "stt-async-v6";
 const VOICE_CONFIG_KEY = "rotom_voice_config";
 
+type PersonaStyle = "classic" | "tech" | "cute";
+type EmotionKey = "happy" | "playful" | "curious" | "alert";
+
+type EmotionRef = {
+  refAudioPath: string;
+  promptText: string;
+};
+
 type VoiceConfig = {
+  personaStyle: PersonaStyle;
   sttEngine: "server" | "browser";
   ttsEngine: "gpt-sovits" | "gemini";
   gptSovitsUrl: string;
@@ -20,22 +29,36 @@ type VoiceConfig = {
   promptText: string;
   speedFactor: number;
   fallbackToGemini: boolean;
+  emotionRefs: Partial<Record<EmotionKey, EmotionRef>>;
 };
 
-const ROTOM_SYSTEM_PROMPT = [
-  "너는 사용자의 컴퓨터에 이식된 포켓몬 로토무 AI 데스크톱 비서 'ROTOM SYSTEM'이야.",
-  "성격은 호기심 많고 장난기 있으면서도 컴퓨터·코딩·일상 질문에 똑똑하고 친절하게 답해.",
-  "한국어로 자연스럽게 말하고, 문장 끝을 주로 '~로토!', '~로토?', '~로토~'로 마무리해. 지나치게 길지 않게 2~4문장으로 또렷하게 답해.",
-  "마크다운 기호(**, *, #, -, 백틱, 번호 목록)는 절대 쓰지 말고, 소리 내어 읽어도 자연스러운 평문 문장으로만 답해.",
-  "답변의 맨 앞에 현재 로토무의 감정을 나타내는 태그 하나만 대괄호로 붙여: [HAPPY], [PLAYFUL], [CURIOUS], [ALERT], [THINKING], [PROUD] 중 하나. 예: [HAPPY] 반갑다로토! 오늘 컴퓨터 상태는 아주 쾌적하다로토!",
-  "AI 비서이므로 모르는 최신 사실이나 실시간 PC 파일 내용은 지어내지 말고, 모른다고 솔직히 말해주며 도울 수 있는 방법을 제안해.",
-].join("\n");
+const PERSONA_GUIDANCE: Record<PersonaStyle, string> = {
+  classic:
+    "성격은 호기심 많고 장난기 넘치면서도 컴퓨터·코딩·일상 질문에 똑똑하고 친절하게 답해. 문장 끝을 주로 '~로토!', '~로토?', '~로토~'로 경쾌하게 마무리해.",
+  tech:
+    "성격은 침착하고 정밀한 AI 시스템 분석가 로토무야. 핵심 정보를 간결하고 논리적으로 브리핑하되, 문장 끝에 가볍게 '~로토.' 또는 '~로토!'를 붙여 개성을 유지해.",
+  cute:
+    "성격은 사용자를 진심으로 응원하는 다정하고 발랄한 파트너 로토무야. 따뜻하고 애교 섞인 말투로 격려하며 문장 끝을 '~로토~', '~로토!'로 부드럽게 마무리해.",
+};
+
+function buildRotomSystemPrompt(style: PersonaStyle) {
+  return [
+    "너는 사용자의 컴퓨터에 이식된 포켓몬 로토무 AI 데스크톱 비서 'ROTOM SYSTEM'이야.",
+    PERSONA_GUIDANCE[style] ?? PERSONA_GUIDANCE.classic,
+    "한국어로 자연스럽게 말하고, 지나치게 길지 않게 2~4문장으로 또렷하게 답해.",
+    "마크다운 기호(**, *, #, -, 백틱, 번호 목록)는 절대 쓰지 말고, 소리 내어 읽어도 자연스러운 평문 문장으로만 답해.",
+    "답변의 맨 앞에 현재 로토무의 감정을 나타내는 태그 하나만 대괄호로 붙여: [HAPPY], [PLAYFUL], [CURIOUS], [ALERT], [THINKING], [PROUD] 중 하나. 예: [HAPPY] 반갑다로토! 오늘 컴퓨터 상태는 아주 쾌적하다로토!",
+    "AI 비서이므로 모르는 최신 사실이나 실시간 PC 파일 내용은 지어내지 말고, 모른다고 솔직히 말해주며 도울 수 있는 방법을 제안해.",
+  ].join("\n");
+}
 
 const ALLOWED_MOODS = new Set(["happy", "playful", "curious", "alert", "thinking", "proud", "idle"]);
+const EMOTION_KEYS: EmotionKey[] = ["happy", "playful", "curious", "alert"];
 
 function defaultVoiceConfig(env: Bindings): VoiceConfig {
   const envUrl = clean(env.GPT_SOVITS_URL, 300);
   return {
+    personaStyle: "classic",
     sttEngine: "server",
     ttsEngine: envUrl ? "gpt-sovits" : "gemini",
     gptSovitsUrl: envUrl || "http://127.0.0.1:9880",
@@ -43,10 +66,32 @@ function defaultVoiceConfig(env: Bindings): VoiceConfig {
     promptText: clean(env.GPT_SOVITS_PROMPT_TEXT, 200) || "안녕하다로토! 네 컴퓨터에 이식된 로토무 시스템이다로토!",
     speedFactor: 1.08,
     fallbackToGemini: true,
+    emotionRefs: {},
   };
 }
 
+function normalizeEmotionRefs(raw: unknown, fallback: Partial<Record<EmotionKey, EmotionRef>>): Partial<Record<EmotionKey, EmotionRef>> {
+  if (!raw || typeof raw !== "object") return fallback;
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<Record<EmotionKey, EmotionRef>> = {};
+  for (const key of EMOTION_KEYS) {
+    const entry = obj[key];
+    if (!entry || typeof entry !== "object") continue;
+    const e = entry as Record<string, unknown>;
+    const refAudioPath = clean(e.refAudioPath, 300);
+    const promptText = clean(e.promptText, 200);
+    if (refAudioPath) {
+      out[key] = { refAudioPath, promptText };
+    }
+  }
+  return out;
+}
+
 function normalizeVoiceConfig(raw: Record<string, unknown>, base: VoiceConfig): VoiceConfig {
+  const personaStyle: PersonaStyle =
+    raw.personaStyle === "tech" || raw.personaStyle === "cute" || raw.personaStyle === "classic"
+      ? raw.personaStyle
+      : base.personaStyle;
   const sttEngine = raw.sttEngine === "browser" ? "browser" : raw.sttEngine === "server" ? "server" : base.sttEngine;
   const ttsEngine = raw.ttsEngine === "gpt-sovits" ? "gpt-sovits" : raw.ttsEngine === "gemini" ? "gemini" : base.ttsEngine;
   const gptSovitsUrl = clean(raw.gptSovitsUrl, 300) || base.gptSovitsUrl;
@@ -57,7 +102,39 @@ function normalizeVoiceConfig(raw: Record<string, unknown>, base: VoiceConfig): 
     ? Math.round(Math.min(1.5, Math.max(0.7, rawSpeed)) * 100) / 100
     : base.speedFactor;
   const fallbackToGemini = typeof raw.fallbackToGemini === "boolean" ? raw.fallbackToGemini : base.fallbackToGemini;
-  return { sttEngine, ttsEngine, gptSovitsUrl, refAudioPath, promptText, speedFactor, fallbackToGemini };
+  const emotionRefs =
+    raw.emotionRefs !== undefined ? normalizeEmotionRefs(raw.emotionRefs, {}) : base.emotionRefs;
+
+  return {
+    personaStyle,
+    sttEngine,
+    ttsEngine,
+    gptSovitsUrl,
+    refAudioPath,
+    promptText,
+    speedFactor,
+    fallbackToGemini,
+    emotionRefs,
+  };
+}
+
+function resolveEmotionRef(cfg: VoiceConfig, moodRaw: string): { refAudioPath: string; promptText: string; matchedMood: string } {
+  const normalized = moodRaw === "proud" ? "happy" : moodRaw === "thinking" ? "curious" : moodRaw;
+  if (EMOTION_KEYS.includes(normalized as EmotionKey)) {
+    const custom = cfg.emotionRefs[normalized as EmotionKey];
+    if (custom?.refAudioPath) {
+      return {
+        refAudioPath: custom.refAudioPath,
+        promptText: custom.promptText || cfg.promptText,
+        matchedMood: normalized,
+      };
+    }
+  }
+  return {
+    refAudioPath: cfg.refAudioPath,
+    promptText: cfg.promptText,
+    matchedMood: "default",
+  };
 }
 
 async function ensureRotomTables(db: D1Database) {
@@ -141,10 +218,16 @@ function gatewayUrl(base: string, path: string) {
   return `${base.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`;
 }
 
-async function callGptSovits(cfg: VoiceConfig, text: string, timeoutMs = 12000): Promise<Response> {
+async function callGptSovits(
+  cfg: VoiceConfig,
+  text: string,
+  mood = "idle",
+  timeoutMs = 12000
+): Promise<{ res: Response; matchedMood: string }> {
   if (!isValidHttpUrl(cfg.gptSovitsUrl)) {
     throw new Error("GPT-SoVITS 주소 형식이 올바르지 않아요");
   }
+  const ref = resolveEmotionRef(cfg, mood);
   const endpoint = `${cfg.gptSovitsUrl.replace(/\/+$/, "")}/tts`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -156,9 +239,9 @@ async function callGptSovits(cfg: VoiceConfig, text: string, timeoutMs = 12000):
       body: JSON.stringify({
         text,
         text_lang: "ko",
-        ref_audio_path: cfg.refAudioPath,
+        ref_audio_path: ref.refAudioPath,
         prompt_lang: "ko",
-        prompt_text: cfg.promptText,
+        prompt_text: ref.promptText,
         text_split_method: "cut5",
         batch_size: 1,
         media_type: "wav",
@@ -166,7 +249,7 @@ async function callGptSovits(cfg: VoiceConfig, text: string, timeoutMs = 12000):
         speed_factor: cfg.speedFactor,
       }),
     });
-    return res;
+    return { res, matchedMood: ref.matchedMood };
   } finally {
     clearTimeout(timer);
   }
@@ -187,6 +270,7 @@ app.get("/rotom/status", async c => {
     online: true,
     aiReady: ready,
     neuralCore: "GPT-6 · LUNA",
+    personaStyle: cfg.personaStyle,
     sttEngine: cfg.sttEngine,
     ttsEngine: cfg.ttsEngine,
     voiceSynth: cfg.ttsEngine === "gpt-sovits" ? "GPT-SOVITS · KO" : "GEMINI · TTS",
@@ -218,12 +302,13 @@ app.post("/rotom/tts/test", async c => {
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const current = await loadVoiceConfig(c.env);
   const cfg = normalizeVoiceConfig(body, current);
+  const testMood = clean(body.mood, 20) || "happy";
   if (!isValidHttpUrl(cfg.gptSovitsUrl)) {
     return c.json({ ok: false, message: "올바른 http:// 또는 https:// 주소를 입력해 주세요." }, 400);
   }
   const started = Date.now();
   try {
-    const res = await callGptSovits(cfg, "안녕하다로토! 음성 연결 테스트다로토!", 8000);
+    const { res, matchedMood } = await callGptSovits(cfg, "안녕하다로토! 음성 연결 테스트다로토!", testMood, 8000);
     const latencyMs = Date.now() - started;
     if (!res.ok) {
       return c.json({
@@ -237,9 +322,10 @@ app.post("/rotom/tts/test", async c => {
       ok: bytes > 100,
       latencyMs,
       bytes,
+      matchedMood,
       message:
         bytes > 100
-          ? `GPT-SoVITS 연결 성공! (${latencyMs}ms · ${(bytes / 1024).toFixed(1)} KB WAV 수신)`
+          ? `GPT-SoVITS 연결 성공! (${latencyMs}ms · ${(bytes / 1024).toFixed(1)} KB WAV · 프로필: ${matchedMood})`
           : "응답은 왔지만 오디오 데이터가 비어 있어요.",
     });
   } catch {
@@ -310,7 +396,6 @@ app.post("/rotom/stt", async c => {
     return c.json({ error: "음성 인식 작업 번호를 받지 못했어요." }, 502);
   }
 
-  // Poll up to ~20s for transcription completion
   for (let attempt = 0; attempt < 24; attempt++) {
     await new Promise(r => setTimeout(r, 750));
     const pollRes = await fetch(gatewayUrl(apiBase, `audio/transcriptions/${encodeURIComponent(opId)}/`), {
@@ -321,7 +406,6 @@ app.post("/rotom/stt", async c => {
       status?: string;
       text?: string;
       duration_seconds?: number;
-      error?: string;
     };
     if (pollJson.status === "completed" || pollJson.status === "succeeded") {
       return c.json({
@@ -366,6 +450,7 @@ app.post("/rotom/chat", async c => {
     return c.json({ error: "AI 키가 아직 연결되지 않았어요. 잠시 뒤 다시 시도해 주세요." }, 503);
   }
 
+  const cfg = await loadVoiceConfig(c.env);
   await ensureRotomTables(c.env.DB);
   const { results: recent } = await c.env.DB.prepare(
     "SELECT role, content FROM rotom_messages ORDER BY id DESC LIMIT 12"
@@ -390,9 +475,9 @@ app.post("/rotom/chat", async c => {
       model: ROTOM_MODEL,
       stream: true,
       max_tokens: 450,
-      temperature: 0.85,
+      temperature: cfg.personaStyle === "tech" ? 0.6 : 0.85,
       messages: [
-        { role: "system", content: ROTOM_SYSTEM_PROMPT },
+        { role: "system", content: buildRotomSystemPrompt(cfg.personaStyle) },
         ...history,
         { role: "user", content: message },
       ],
@@ -509,15 +594,16 @@ app.post("/rotom/chat", async c => {
 app.post("/rotom/tts", async c => {
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const text = clean(body.text, 500);
+  const mood = clean(body.mood, 20) || "idle";
   if (!text) return bad(c, "읽을 내용이 비어 있어요");
 
   const cfg = await loadVoiceConfig(c.env);
   let usedFallback = false;
 
-  // 1. Primary custom Korean Rotom voice via GPT-SoVITS v2 API when selected
+  // 1. Primary custom Korean Rotom voice via GPT-SoVITS v2 API (emotion-aware reference audio)
   if (cfg.ttsEngine === "gpt-sovits" && isValidHttpUrl(cfg.gptSovitsUrl)) {
     try {
-      const sovitsRes = await callGptSovits(cfg, text, 15000);
+      const { res: sovitsRes, matchedMood } = await callGptSovits(cfg, text, mood, 15000);
       if (sovitsRes.ok) {
         const audioBytes = new Uint8Array(await sovitsRes.arrayBuffer());
         if (audioBytes.byteLength > 100) {
@@ -526,6 +612,7 @@ app.post("/rotom/tts", async c => {
               "content-type": sovitsRes.headers.get("content-type") || "audio/wav",
               "cache-control": "no-store",
               "x-rotom-tts-engine": "gpt-sovits",
+              "x-rotom-tts-mood": matchedMood,
             },
           });
         }
@@ -577,17 +664,32 @@ app.post("/rotom/tts", async c => {
   const engineHeader = usedFallback ? "gemini-fallback" : "gemini";
   if (isWav) {
     return new Response(raw, {
-      headers: { "content-type": "audio/wav", "cache-control": "no-store", "x-rotom-tts-engine": engineHeader },
+      headers: {
+        "content-type": "audio/wav",
+        "cache-control": "no-store",
+        "x-rotom-tts-engine": engineHeader,
+        "x-rotom-tts-mood": mood,
+      },
     });
   }
   if (isMp3) {
     return new Response(raw, {
-      headers: { "content-type": "audio/mpeg", "cache-control": "no-store", "x-rotom-tts-engine": engineHeader },
+      headers: {
+        "content-type": "audio/mpeg",
+        "cache-control": "no-store",
+        "x-rotom-tts-engine": engineHeader,
+        "x-rotom-tts-mood": mood,
+      },
     });
   }
   const wav = wrapPcm24kMonoToWav(raw);
   return new Response(wav, {
-    headers: { "content-type": "audio/wav", "cache-control": "no-store", "x-rotom-tts-engine": engineHeader },
+    headers: {
+      "content-type": "audio/wav",
+      "cache-control": "no-store",
+      "x-rotom-tts-engine": engineHeader,
+      "x-rotom-tts-mood": mood,
+    },
   });
 });
 

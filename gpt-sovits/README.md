@@ -60,7 +60,7 @@ GPT-SoVITS 폴더에서 `go-webui.bat`(Windows) 또는 `python webui.py`(Linux)�
    - **로컬에서 ROTOM SYSTEM 실행 시**: `npm run dev` 실행 후 화면 상단 **GPT-SoVITS 설정**에서
      - TTS 엔진: **GPT-SoVITS (한국어 로토무)** 선택
      - 주소: `http://127.0.0.1:9880`
-     - 참조 음성 경로(`ref_audio_path`)와 참조 대사(`prompt_text`) 입력 → **연결 테스트** → **설정 저장**
+     - 기본 참조 음성(`ref_audio_path`)·대사(`prompt_text`) 입력, 필요하면 **감정별 참조 음성(`happy` / `playful` / `curious` / `alert`)**도 함께 등록 → **연결 테스트** → **설정 저장**
    - **웹 배포/미리보기에서 내 PC 서버로 연결 시**: Cloudflare Quick Tunnel로 HTTPS 주소를 발급받아 위 주소 칸에 입력합니다.
      ```bash
      cloudflared tunnel --url http://127.0.0.1:9880

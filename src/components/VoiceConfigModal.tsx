@@ -1,7 +1,16 @@
 import { useState } from "react";
-import { CheckCircle2, Loader2, Radio, Sliders, X, AlertCircle } from "lucide-react";
+import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, Loader2, Radio, Sliders, X } from "lucide-react";
+
+export type PersonaStyle = "classic" | "tech" | "cute";
+export type EmotionKey = "happy" | "playful" | "curious" | "alert";
+
+export type EmotionRef = {
+  refAudioPath: string;
+  promptText: string;
+};
 
 export type VoiceConfig = {
+  personaStyle: PersonaStyle;
   sttEngine: "server" | "browser";
   ttsEngine: "gpt-sovits" | "gemini";
   gptSovitsUrl: string;
@@ -9,6 +18,7 @@ export type VoiceConfig = {
   promptText: string;
   speedFactor: number;
   fallbackToGemini: boolean;
+  emotionRefs: Partial<Record<EmotionKey, EmotionRef>>;
 };
 
 type Props = {
@@ -17,12 +27,65 @@ type Props = {
   onSaved: (next: VoiceConfig) => void;
 };
 
+const PERSONA_OPTIONS: Array<{ id: PersonaStyle; title: string; desc: string }> = [
+  { id: "classic", title: "기본 장난꾸러기", desc: "활발하고 호기심 많은 ~로토! 말투" },
+  { id: "tech", title: "시스템 분석가", desc: "침착·논리적인 브리핑형 ~로토." },
+  { id: "cute", title: "다정한 파트너", desc: "응원하고 애교 섞인 ~로토~" },
+];
+
+const EMOTION_SLOTS: Array<{ key: EmotionKey; label: string; samplePath: string; samplePrompt: string }> = [
+  {
+    key: "happy",
+    label: "신남 (happy / proud)",
+    samplePath: "gpt-sovits/ref/rotom_ko_happy.wav",
+    samplePrompt: "와아! 기분 최고다로토!",
+  },
+  {
+    key: "playful",
+    label: "장난 (playful)",
+    samplePath: "gpt-sovits/ref/rotom_ko_playful.wav",
+    samplePrompt: "히히, 내 전기 장난 한 번 볼래로토?",
+  },
+  {
+    key: "curious",
+    label: "집중·호기심 (curious / thinking)",
+    samplePath: "gpt-sovits/ref/rotom_ko_curious.wav",
+    samplePrompt: "음? 그건 어떤 원리인지 궁금하다로토!",
+  },
+  {
+    key: "alert",
+    label: "충격·긴급 (alert)",
+    samplePath: "gpt-sovits/ref/rotom_ko_alert.wav",
+    samplePrompt: "찌릿! 지금 당장 확인해 보라로토!",
+  },
+];
+
 export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
-  const [draft, setDraft] = useState<VoiceConfig>(config);
+  const [draft, setDraft] = useState<VoiceConfig>({
+    ...config,
+    emotionRefs: { ...(config.emotionRefs ?? {}) },
+  });
+  const [showEmotions, setShowEmotions] = useState(
+    () => Object.keys(config.emotionRefs ?? {}).length > 0
+  );
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const updateEmotionRef = (key: EmotionKey, field: keyof EmotionRef, value: string) => {
+    setDraft(prev => {
+      const current = prev.emotionRefs[key] ?? { refAudioPath: "", promptText: "" };
+      const nextEntry = { ...current, [field]: value };
+      const nextMap = { ...prev.emotionRefs };
+      if (!nextEntry.refAudioPath.trim() && !nextEntry.promptText.trim()) {
+        delete nextMap[key];
+      } else {
+        nextMap[key] = nextEntry;
+      }
+      return { ...prev, emotionRefs: nextMap };
+    });
+  };
 
   const handleTest = async () => {
     setTesting(true);
@@ -77,13 +140,13 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
       aria-modal="true"
       aria-labelledby="voice-config-title"
     >
-      <div className="w-full max-w-lg rounded-lg border border-cyan-400/40 bg-[#081220] text-[#e6f4fa] shadow-[0_20px_60px_rgba(0,0,0,0.75)] overflow-hidden">
+      <div className="w-full max-w-xl rounded-lg border border-cyan-400/40 bg-[#081220] text-[#e6f4fa] shadow-[0_20px_60px_rgba(0,0,0,0.75)] overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-cyan-400/20">
           <div className="flex items-center gap-2">
             <Sliders className="w-4 h-4 text-cyan-300" />
             <h2 id="voice-config-title" className="text-sm font-semibold text-cyan-100">
-              음성 파이프라인 설정 (STT → GPT-SoVITS TTS)
+              로토무 말투 &amp; 음성 파이프라인 설정 (STT → GPT-SoVITS)
             </h2>
           </div>
           <button
@@ -97,26 +160,48 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
         </div>
 
         <form onSubmit={handleSave} className="p-5 space-y-4 max-h-[82vh] overflow-y-auto text-sm" style={{ wordBreak: "keep-all" }}>
+          {/* Persona Style */}
+          <div>
+            <label className="block text-xs font-semibold text-cyan-200 mb-2">1. 로토무 말투 스타일</label>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {PERSONA_OPTIONS.map(opt => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setDraft(d => ({ ...d, personaStyle: opt.id }))}
+                  className={`text-left p-2.5 rounded border cursor-pointer ${
+                    draft.personaStyle === opt.id
+                      ? "border-cyan-300 bg-cyan-400/15 text-cyan-50"
+                      : "border-cyan-400/20 bg-[#0c1a2e]/70 text-cyan-200/75"
+                  }`}
+                >
+                  <div className="text-xs font-semibold">{opt.title}</div>
+                  <div className="text-[11px] text-cyan-200/70 mt-0.5">{opt.desc}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* STT Mode */}
           <div>
-            <label className="block text-xs font-semibold text-cyan-200 mb-2">1. 음성 인식 (STT)</label>
+            <label className="block text-xs font-semibold text-cyan-200 mb-2">2. 음성 인식 (STT)</label>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() => setDraft(d => ({ ...d, sttEngine: "server" }))}
-                className={`text-left p-3 rounded border cursor-pointer ${
+                className={`text-left p-2.5 rounded border cursor-pointer ${
                   draft.sttEngine === "server"
                     ? "border-cyan-300 bg-cyan-400/15 text-cyan-50"
                     : "border-cyan-400/20 bg-[#0c1a2e]/70 text-cyan-200/75"
                 }`}
               >
                 <div className="text-xs font-semibold">AI 고정밀 STT (추천)</div>
-                <div className="text-[11px] text-cyan-200/70 mt-0.5">마이크 녹음·오디오 파일을 한국어 AI로 정확히 변환</div>
+                <div className="text-[11px] text-cyan-200/70 mt-0.5">마이크 녹음·오디오 파일을 한국어 AI로 변환</div>
               </button>
               <button
                 type="button"
                 onClick={() => setDraft(d => ({ ...d, sttEngine: "browser" }))}
-                className={`text-left p-3 rounded border cursor-pointer ${
+                className={`text-left p-2.5 rounded border cursor-pointer ${
                   draft.sttEngine === "browser"
                     ? "border-cyan-300 bg-cyan-400/15 text-cyan-50"
                     : "border-cyan-400/20 bg-[#0c1a2e]/70 text-cyan-200/75"
@@ -130,24 +215,24 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
 
           {/* TTS Engine */}
           <div>
-            <label className="block text-xs font-semibold text-cyan-200 mb-2">2. 로토무 음성 합성 (TTS)</label>
+            <label className="block text-xs font-semibold text-cyan-200 mb-2">3. 로토무 음성 합성 (TTS)</label>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() => setDraft(d => ({ ...d, ttsEngine: "gpt-sovits" }))}
-                className={`text-left p-3 rounded border cursor-pointer ${
+                className={`text-left p-2.5 rounded border cursor-pointer ${
                   draft.ttsEngine === "gpt-sovits"
                     ? "border-orange-400 bg-orange-500/15 text-orange-50"
                     : "border-cyan-400/20 bg-[#0c1a2e]/70 text-cyan-200/75"
                 }`}
               >
                 <div className="text-xs font-semibold">GPT-SoVITS (한국어 로토무)</div>
-                <div className="text-[11px] text-cyan-200/70 mt-0.5">직접 학습한 한국어 로토무 목소리 서버 연동</div>
+                <div className="text-[11px] text-cyan-200/70 mt-0.5">학습한 한국어 로토무 모델 + 감정별 참조 음성</div>
               </button>
               <button
                 type="button"
                 onClick={() => setDraft(d => ({ ...d, ttsEngine: "gemini" }))}
-                className={`text-left p-3 rounded border cursor-pointer ${
+                className={`text-left p-2.5 rounded border cursor-pointer ${
                   draft.ttsEngine === "gemini"
                     ? "border-cyan-300 bg-cyan-400/15 text-cyan-50"
                     : "border-cyan-400/20 bg-[#0c1a2e]/70 text-cyan-200/75"
@@ -190,7 +275,7 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
 
             <div>
               <label htmlFor="sovits-ref" className="block text-[11px] text-cyan-200/80 mb-1">
-                참조 로토무 음성 경로 (ref_audio_path)
+                기본 참조 로토무 음성 경로 (ref_audio_path)
               </label>
               <input
                 id="sovits-ref"
@@ -204,7 +289,7 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
 
             <div>
               <label htmlFor="sovits-prompt" className="block text-[11px] text-cyan-200/80 mb-1">
-                참조 음성 대사 (prompt_text · 한국어)
+                기본 참조 대사 (prompt_text · 한국어)
               </label>
               <input
                 id="sovits-prompt"
@@ -216,7 +301,50 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
               />
             </div>
 
-            <div className="flex items-center justify-between gap-3">
+            {/* Emotion-specific Reference Audio Accordion */}
+            <div className="pt-1 border-t border-cyan-400/15">
+              <button
+                type="button"
+                onClick={() => setShowEmotions(v => !v)}
+                className="w-full flex items-center justify-between py-1 text-xs text-cyan-200 hover:text-cyan-50 cursor-pointer"
+              >
+                <span>감정별 참조 음성 자동 전환 (선택 · {Object.keys(draft.emotionRefs).length}/4 설정됨)</span>
+                {showEmotions ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+              </button>
+              {showEmotions && (
+                <div className="mt-2 space-y-2.5">
+                  <p className="text-[11px] text-cyan-300/70">
+                    로토무 답변 감정에 맞춰 해당 감정 톤의 참조 음성을 자동으로 바꿔 불러요. 비워 둔 감정은 기본 참조 음성을 써요.
+                  </p>
+                  {EMOTION_SLOTS.map(slot => {
+                    const current = draft.emotionRefs[slot.key] ?? { refAudioPath: "", promptText: "" };
+                    return (
+                      <div key={slot.key} className="rounded border border-cyan-400/20 bg-[#071120]/80 p-2.5 space-y-1.5">
+                        <div className="text-[11px] font-semibold text-cyan-100">{slot.label}</div>
+                        <input
+                          type="text"
+                          aria-label={`${slot.label} 참조 음성 경로`}
+                          value={current.refAudioPath}
+                          onChange={e => updateEmotionRef(slot.key, "refAudioPath", e.target.value)}
+                          placeholder={`예시: ${slot.samplePath}`}
+                          className="w-full !min-h-[34px] px-2.5 py-1 text-xs !bg-[#050b16] !border-cyan-400/25 !text-cyan-50"
+                        />
+                        <input
+                          type="text"
+                          aria-label={`${slot.label} 참조 대사`}
+                          value={current.promptText}
+                          onChange={e => updateEmotionRef(slot.key, "promptText", e.target.value)}
+                          placeholder={`예시: ${slot.samplePrompt}`}
+                          className="w-full !min-h-[34px] px-2.5 py-1 text-xs !bg-[#050b16] !border-cyan-400/25 !text-cyan-50"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-3 pt-1">
               <label htmlFor="sovits-speed" className="text-[11px] text-cyan-200/80">
                 말하기 속도 ({draft.speedFactor.toFixed(2)}x)
               </label>
@@ -258,10 +386,6 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
                 <span>{testResult.message}</span>
               </div>
             )}
-
-            <p className="text-[11px] text-cyan-300/70 leading-relaxed">
-              한국어 로토무 목소리 학습은 GPU가 있는 내 PC에서 저장소의 <code className="text-cyan-200">gpt-sovits/</code> 안내와 스크립트로 진행한 뒤, 실행된 주소를 위에 입력하면 바로 연동돼요.
-            </p>
           </div>
 
           {error && (
