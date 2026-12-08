@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity, Grid2X2, Image as ImageIcon, Smile } from "lucide-react";
+import { Activity, Grid2X2, Image as ImageIcon, Sliders, Smile } from "lucide-react";
 import HudBackdrop from "../components/HudBackdrop";
 import RotomConsole, { type ChatMessage } from "../components/RotomConsole";
 import RotomCore, { type RotomMood, type RotomStatus } from "../components/RotomCore";
 import TelemetryPanel, { type TelemetrySnapshot } from "../components/TelemetryPanel";
+import VoiceConfigModal, { type VoiceConfig } from "../components/VoiceConfigModal";
+import VoicePipelineBar, { type PipelineMetrics, type PipelineStage } from "../components/VoicePipelineBar";
 
 type SpeechRecCtor = new () => {
   lang: string;
@@ -30,23 +32,45 @@ const POKE_LINES = [
   "오옷, 화면 터치 감지됐다로토!",
 ];
 
+const DEFAULT_VOICE_CONFIG: VoiceConfig = {
+  personaStyle: "classic",
+  sttEngine: "server",
+  ttsEngine: "gemini",
+  gptSovitsUrl: "http://127.0.0.1:9880",
+  refAudioPath: "gpt-sovits/ref/rotom_ko_ref.wav",
+  promptText: "안녕하다로토! 네 컴퓨터에 이식된 로토무 시스템이다로토!",
+  speedFactor: 1.08,
+  fallbackToGemini: true,
+  emotionRefs: {},
+};
+
 export default function Home() {
   const [now, setNow] = useState(() => new Date());
   const [theme, setTheme] = useState<"pixel" | "grid">("pixel");
   const [showMobileHud, setShowMobileHud] = useState(false);
+  const [showVoiceModal, setShowVoiceModal] = useState(false);
 
   const [status, setStatus] = useState<RotomStatus>("listening");
   const [micActive, setMicActive] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
   const [mood, setMood] = useState<RotomMood>("idle");
   const [subtitle, setSubtitle] = useState("듣고 있다로토...");
   const [audioLevel, setAudioLevel] = useState(0);
 
+  const [pipelineStage, setPipelineStage] = useState<PipelineStage>("idle");
+  const [pipelineMetrics, setPipelineMetrics] = useState<PipelineMetrics>({
+    sttMs: null,
+    llmMs: null,
+    ttsMs: null,
+    ttsUsed: null,
+  });
+
+  const [voiceConfig, setVoiceConfig] = useState<VoiceConfig>(DEFAULT_VOICE_CONFIG);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [neuralCore, setNeuralCore] = useState("GPT-6 · LUNA");
-  const [voiceSynth, setVoiceSynth] = useState("GEMINI · TTS");
 
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>({
     cpu: 24,
@@ -65,6 +89,8 @@ export default function Home() {
   statusRef.current = status;
 
   const recRef = useRef<InstanceType<SpeechRecCtor> | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
@@ -83,8 +109,8 @@ export default function Home() {
       setNow(new Date());
       setTelemetry(prev => {
         const st = statusRef.current;
-        const cpuTarget = st === "thinking" ? 68 : st === "speaking" ? 44 : st === "listening" ? 32 : 22;
-        const gpuTarget = st === "thinking" ? 62 : st === "speaking" ? 48 : 30;
+        const cpuTarget = st === "thinking" ? 68 : st === "speaking" ? 48 : st === "listening" ? 32 : 22;
+        const gpuTarget = st === "thinking" ? 62 : st === "speaking" ? 56 : 30;
         const jitter = () => (Math.random() - 0.5) * 8;
         const nextCpu = Math.round(Math.min(96, Math.max(12, prev.cpu * 0.55 + cpuTarget * 0.45 + jitter())));
         const nextGpu = Math.round(Math.min(94, Math.max(14, prev.gpu * 0.6 + gpuTarget * 0.4 + jitter())));
@@ -107,15 +133,22 @@ export default function Home() {
     return () => clearInterval(id);
   }, []);
 
-  // Load initial status and saved conversation from D1
+  // Load initial status, voice config, and saved conversation
   useEffect(() => {
     let active = true;
     fetch("/api/rotom/status")
       .then(r => (r.ok ? r.json() : null))
-      .then((d: { neuralCore?: string; voiceSynth?: string } | null) => {
+      .then((d: { neuralCore?: string } | null) => {
         if (!active || !d) return;
         if (d.neuralCore) setNeuralCore(d.neuralCore);
-        if (d.voiceSynth) setVoiceSynth(d.voiceSynth);
+      })
+      .catch(() => {});
+
+    fetch("/api/rotom/voice-config")
+      .then(r => (r.ok ? r.json() : null))
+      .then((d: { config?: VoiceConfig } | null) => {
+        if (!active || !d?.config) return;
+        setVoiceConfig(d.config);
       })
       .catch(() => {});
 
@@ -162,6 +195,7 @@ export default function Home() {
   const speakBrowserFallback = useCallback((text: string) => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
       setStatus("idle");
+      setPipelineStage("idle");
       return;
     }
     window.speechSynthesis.cancel();
@@ -176,45 +210,61 @@ export default function Home() {
     };
     utt.onstart = () => {
       setStatus("speaking");
+      setPipelineStage("tts");
+      setPipelineMetrics(prev => ({ ...prev, ttsUsed: "browser" }));
       fakeRaf = requestAnimationFrame(pulse);
     };
     utt.onend = () => {
       cancelAnimationFrame(fakeRaf);
       setAudioLevel(0);
       setStatus("idle");
+      setPipelineStage("idle");
     };
     utt.onerror = () => {
       cancelAnimationFrame(fakeRaf);
       setAudioLevel(0);
       setStatus("idle");
+      setPipelineStage("idle");
     };
     window.speechSynthesis.speak(utt);
   }, []);
 
   const speakReply = useCallback(
-    async (text: string) => {
+    async (text: string, replyMood: RotomMood = "happy") => {
       if (!voiceEnabled || !text.trim()) {
         setStatus("idle");
+        setPipelineStage("idle");
         return;
       }
       stopAudioPlayback();
       setStatus("speaking");
+      setPipelineStage("tts");
+      const ttsStart = performance.now();
       try {
         const res = await fetch("/api/rotom/tts", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ text: text.slice(0, 450) }),
+          body: JSON.stringify({ text: text.slice(0, 450), mood: replyMood }),
         });
         if (!res.ok) {
           speakBrowserFallback(text);
           return;
         }
+        const usedHeader = res.headers.get("x-rotom-tts-engine") as PipelineMetrics["ttsUsed"] | null;
+        const ttsElapsed = Math.round(performance.now() - ttsStart);
+        setPipelineMetrics(prev => ({
+          ...prev,
+          ttsMs: ttsElapsed,
+          ttsUsed: usedHeader || (voiceConfig.ttsEngine === "gpt-sovits" ? "gpt-sovits" : "gemini"),
+        }));
+
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
         audioRef.current = audio;
 
-        const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        const Ctx =
+          window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (Ctx) {
           if (!audioCtxRef.current) audioCtxRef.current = new Ctx();
           const ctx = audioCtxRef.current;
@@ -243,6 +293,7 @@ export default function Home() {
           cancelAnimationFrame(meterRafRef.current);
           setAudioLevel(0);
           setStatus("idle");
+          setPipelineStage("idle");
         };
         audio.onerror = () => {
           URL.revokeObjectURL(url);
@@ -256,11 +307,11 @@ export default function Home() {
         speakBrowserFallback(text);
       }
     },
-    [voiceEnabled, stopAudioPlayback, speakBrowserFallback]
+    [voiceEnabled, voiceConfig.ttsEngine, stopAudioPlayback, speakBrowserFallback]
   );
 
   const sendMessage = useCallback(
-    async (overrideText?: string) => {
+    async (overrideText?: string, sttDurationMs?: number | null) => {
       const text = (overrideText ?? input).trim();
       if (!text) return;
 
@@ -272,9 +323,17 @@ export default function Home() {
       const botId = `a-${Date.now()}`;
       setMessages(prev => [...prev, userMsg, { id: botId, role: "assistant", content: "" }]);
       setStatus("thinking");
+      setPipelineStage("llm");
+      setPipelineMetrics({
+        sttMs: sttDurationMs ?? null,
+        llmMs: null,
+        ttsMs: null,
+        ttsUsed: null,
+      });
       setMood("thinking");
       setSubtitle("신경망 분석 중이다로토...");
 
+      const llmStart = performance.now();
       try {
         const res = await fetch("/api/rotom/chat", {
           method: "POST",
@@ -293,6 +352,7 @@ export default function Home() {
         const decoder = new TextDecoder();
         let buffer = "";
         let assembled = "";
+        let replyMood: RotomMood = "happy";
 
         while (true) {
           const { done, value } = await reader.read();
@@ -308,7 +368,10 @@ export default function Home() {
             try {
               const evt = JSON.parse(raw) as { mood?: RotomMood; delta?: string; done?: boolean; error?: string };
               if (evt.error) throw new Error(evt.error);
-              if (evt.mood) setMood(evt.mood);
+              if (evt.mood) {
+                replyMood = evt.mood;
+                setMood(evt.mood);
+              }
               if (evt.delta) {
                 assembled += evt.delta;
                 setSubtitle(assembled);
@@ -320,10 +383,14 @@ export default function Home() {
           }
         }
 
+        const llmElapsed = Math.round(performance.now() - llmStart);
+        setPipelineMetrics(prev => ({ ...prev, llmMs: llmElapsed }));
+
         if (assembled.trim()) {
-          await speakReply(assembled.trim());
+          await speakReply(assembled.trim(), replyMood);
         } else {
           setStatus("idle");
+          setPipelineStage("idle");
         }
       } catch (err) {
         const msg =
@@ -335,63 +402,176 @@ export default function Home() {
         setMessages(prev => prev.filter(m => m.id !== botId && m.id !== userMsg.id));
         setMood("alert");
         setStatus("idle");
+        setPipelineStage("idle");
         setSubtitle("통신에 잠깐 노이즈가 끼었다로토...");
       }
     },
     [input, stopAudioPlayback, speakReply]
   );
 
+  // Send recorded/uploaded audio file to Server STT -> LLM -> TTS
+  const transcribeAndSend = useCallback(
+    async (audioBlob: Blob, filename: string) => {
+      setTranscribing(true);
+      setPipelineStage("stt");
+      setStatus("thinking");
+      setMood("curious");
+      setSubtitle("음성 신호를 텍스트로 변환 중이다로토...");
+      setError(null);
+
+      const sttStart = performance.now();
+      try {
+        const fd = new FormData();
+        fd.append("audio", audioBlob, filename);
+        const res = await fetch("/api/rotom/stt", { method: "POST", body: fd });
+        const data = (await res.json().catch(() => ({}))) as { text?: string; latencyMs?: number; error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || "음성 인식에 실패했어요. 다시 시도해 주세요.");
+        }
+        const transcript = (data.text ?? "").trim();
+        const elapsed = data.latencyMs ?? Math.round(performance.now() - sttStart);
+        if (!transcript) {
+          setError("음성에서 말을 찾지 못했어요. 조금 더 크게 말해 주세요.");
+          setStatus("idle");
+          setPipelineStage("idle");
+          setSubtitle("목소리가 잘 안 들렸다로토...");
+          return;
+        }
+        setSubtitle(`"${transcript}"`);
+        setTranscribing(false);
+        await sendMessage(transcript, elapsed);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "음성 인식 중 오류가 발생했어요.");
+        setStatus("idle");
+        setPipelineStage("idle");
+        setSubtitle("음성 분석에 잠깐 문제가 생겼다로토...");
+      } finally {
+        setTranscribing(false);
+      }
+    },
+    [sendMessage]
+  );
+
+  const startAudioMeter = useCallback(async (stream: MediaStream) => {
+    const Ctx =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctx) return;
+    if (!audioCtxRef.current) audioCtxRef.current = new Ctx();
+    const ctx = audioCtxRef.current;
+    if (ctx.state === "suspended") await ctx.resume();
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 128;
+    src.connect(analyser);
+    const buf = new Uint8Array(analyser.frequencyBinCount);
+    const tick = () => {
+      if (!micStreamRef.current) return;
+      analyser.getByteFrequencyData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i];
+      setAudioLevel(Math.min(1, sum / (buf.length * 80)));
+      meterRafRef.current = requestAnimationFrame(tick);
+    };
+    meterRafRef.current = requestAnimationFrame(tick);
+  }, []);
+
   const toggleMic = useCallback(async () => {
-    if (micActive && recRef.current) {
-      recRef.current.stop();
-      recRef.current = null;
+    // 1. Stop active recording / recognition
+    if (micActive) {
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        recorderRef.current.stop();
+        return;
+      }
+      if (recRef.current) {
+        recRef.current.stop();
+        recRef.current = null;
+      }
       stopMeter();
       setMicActive(false);
       setStatus("idle");
+      setPipelineStage("idle");
       setSubtitle("대기 중이다로토~");
-      return;
-    }
-
-    if (!speechCtor) {
-      setError("이 브라우저에서는 마이크 음성 인식을 지원하지 않아요. 채팅창에 직접 입력해 주세요.");
       return;
     }
 
     stopAudioPlayback();
     setError(null);
+
+    // 2. High-precision Server STT (MediaRecorder -> /api/rotom/stt -> LLM -> TTS)
+    if (voiceConfig.sttEngine === "server") {
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+        setError("이 브라우저에서는 마이크 녹음을 지원하지 않아요. 음성 파일 첨부나 브라우저 음성인식을 이용해 주세요.");
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        micStreamRef.current = stream;
+        await startAudioMeter(stream);
+
+        const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+          ? "audio/webm;codecs=opus"
+          : MediaRecorder.isTypeSupported("audio/webm")
+          ? "audio/webm"
+          : "";
+        const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+        recordedChunksRef.current = [];
+        recorderRef.current = recorder;
+
+        recorder.ondataavailable = e => {
+          if (e.data && e.data.size > 0) recordedChunksRef.current.push(e.data);
+        };
+        recorder.onstop = async () => {
+          const chunks = recordedChunksRef.current;
+          recordedChunksRef.current = [];
+          recorderRef.current = null;
+          stopMeter();
+          setMicActive(false);
+          const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+          if (blob.size < 200) {
+            setStatus("idle");
+            setPipelineStage("idle");
+            setSubtitle("녹음이 너무 짧았다로토~");
+            return;
+          }
+          const ext = blob.type.includes("ogg") ? "ogg" : blob.type.includes("wav") ? "wav" : "webm";
+          await transcribeAndSend(blob, `rotom-mic.${ext}`);
+        };
+
+        setMicActive(true);
+        setStatus("listening");
+        setPipelineStage("recording");
+        setMood("curious");
+        setSubtitle("녹음 중이다로토! 다 말하면 마이크 버튼을 다시 눌러 달라로토!");
+        recorder.start();
+      } catch {
+        stopMeter();
+        setMicActive(false);
+        setError("마이크 권한이 거부됐거나 연결된 마이크가 없어요. 브라우저 권한을 확인하거나 음성 파일을 올려 주세요.");
+      }
+      return;
+    }
+
+    // 3. Browser fast SpeechRecognition mode
+    if (!speechCtor) {
+      setError("이 브라우저에서는 브라우저 음성 인식을 지원하지 않아요. 음성 설정에서 AI 고정밀 STT로 바꿔 주세요.");
+      return;
+    }
+
     setMicActive(true);
     setStatus("listening");
+    setPipelineStage("stt");
     setMood("curious");
     setSubtitle("듣고 있다로토... 편하게 말해 보라로토!");
+    const browserSttStart = performance.now();
 
-    // Live mic audio level visualizer
     try {
       if (navigator.mediaDevices?.getUserMedia) {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         micStreamRef.current = stream;
-        const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (Ctx) {
-          if (!audioCtxRef.current) audioCtxRef.current = new Ctx();
-          const ctx = audioCtxRef.current;
-          if (ctx.state === "suspended") await ctx.resume();
-          const src = ctx.createMediaStreamSource(stream);
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 128;
-          src.connect(analyser);
-          const buf = new Uint8Array(analyser.frequencyBinCount);
-          const tick = () => {
-            if (!micStreamRef.current) return;
-            analyser.getByteFrequencyData(buf);
-            let sum = 0;
-            for (let i = 0; i < buf.length; i++) sum += buf[i];
-            setAudioLevel(Math.min(1, sum / (buf.length * 80)));
-            meterRafRef.current = requestAnimationFrame(tick);
-          };
-          meterRafRef.current = requestAnimationFrame(tick);
-        }
+        await startAudioMeter(stream);
       }
     } catch {
-      // SpeechRecognition can still run even if getUserMedia meter fails
+      // SpeechRecognition can still work without meter
     }
 
     const rec = new speechCtor();
@@ -419,6 +599,7 @@ export default function Home() {
       recRef.current = null;
       setMicActive(false);
       setStatus("idle");
+      setPipelineStage("idle");
       if (e.error === "not-allowed") {
         setError("마이크 권한이 거부됐어요. 브라우저 주소창에서 마이크를 허용해 주세요.");
       } else if (e.error !== "no-speech") {
@@ -431,14 +612,32 @@ export default function Home() {
       setMicActive(false);
       const text = finalTranscript.trim();
       if (text) {
-        sendMessage(text);
+        sendMessage(text, Math.round(performance.now() - browserSttStart));
       } else if (statusRef.current === "listening") {
         setStatus("idle");
+        setPipelineStage("idle");
         setSubtitle("대기 중이다로토~");
       }
     };
     rec.start();
-  }, [micActive, speechCtor, stopMeter, stopAudioPlayback, sendMessage]);
+  }, [
+    micActive,
+    voiceConfig.sttEngine,
+    speechCtor,
+    stopMeter,
+    stopAudioPlayback,
+    startAudioMeter,
+    transcribeAndSend,
+    sendMessage,
+  ]);
+
+  const handleUploadAudio = useCallback(
+    async (file: File) => {
+      stopAudioPlayback();
+      await transcribeAndSend(file, file.name);
+    },
+    [stopAudioPlayback, transcribeAndSend]
+  );
 
   const handleClear = useCallback(async () => {
     stopAudioPlayback();
@@ -446,6 +645,8 @@ export default function Home() {
     setMessages([]);
     setMood("happy");
     setStatus("listening");
+    setPipelineStage("idle");
+    setPipelineMetrics({ sttMs: null, llmMs: null, ttsMs: null, ttsUsed: null });
     setSubtitle("대화 기록을 깔끔하게 비웠다로토! 새로 시작하자로토~");
   }, [stopAudioPlayback]);
 
@@ -454,6 +655,12 @@ export default function Home() {
     setMood("playful");
     setSubtitle(line);
   }, []);
+
+  const voiceSynthLabel = !voiceEnabled
+    ? "VOICE · MUTED"
+    : voiceConfig.ttsEngine === "gpt-sovits"
+    ? "GPT-SOVITS · KO"
+    : "GEMINI · TTS";
 
   return (
     <div className="min-h-screen bg-[#080d16] text-[#e6f4fa] relative overflow-x-hidden flex flex-col">
@@ -473,15 +680,28 @@ export default function Home() {
 
           <button
             type="button"
+            onClick={() => setShowVoiceModal(true)}
+            className={`px-2.5 py-1.5 rounded border text-xs flex items-center gap-1.5 backdrop-blur-md cursor-pointer ${
+              voiceConfig.ttsEngine === "gpt-sovits"
+                ? "border-orange-400/60 bg-orange-500/15 text-orange-100"
+                : "border-cyan-400/30 bg-[#081220]/75 text-cyan-200 hover:border-cyan-300"
+            }`}
+          >
+            <Sliders className="w-3.5 h-3.5" />
+            <span>GPT-SoVITS 설정</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowMobileHud(v => !v)}
             className="lg:hidden px-2.5 py-1.5 rounded border border-cyan-400/30 bg-[#081220]/75 text-xs text-cyan-200 flex items-center gap-1.5 backdrop-blur-md cursor-pointer"
           >
             <Activity className="w-3.5 h-3.5" />
-            <span>{showMobileHud ? "시스템 HUD 숨기기" : "시스템 HUD"}</span>
+            <span>{showMobileHud ? "HUD 숨기기" : "시스템 HUD"}</span>
           </button>
         </div>
 
-        {/* Center Title (matches monitor top-center) */}
+        {/* Center Title */}
         <div className="text-center order-first w-full sm:w-auto sm:order-none">
           <h1
             className="text-lg sm:text-xl md:text-2xl tracking-[0.28em] font-bold text-[#c7fbff] drop-shadow-[0_0_12px_rgba(56,242,255,0.45)]"
@@ -526,13 +746,13 @@ export default function Home() {
       </header>
 
       {/* Main 3-column Desktop HUD */}
-      <main className="relative z-10 flex-1 grid grid-cols-1 lg:grid-cols-[268px_1fr_336px] gap-4 px-4 md:px-6 py-2 pb-6 items-center max-w-[1480px] w-full mx-auto">
-        {/* Left: Telemetry HUD (collapsible on mobile, always visible on desktop) */}
+      <main className="relative z-10 flex-1 grid grid-cols-1 lg:grid-cols-[268px_1fr_346px] gap-4 px-4 md:px-6 py-2 pb-6 items-center max-w-[1480px] w-full mx-auto">
+        {/* Left: Telemetry HUD */}
         <div className={`${showMobileHud ? "block" : "hidden"} lg:block order-3 lg:order-1`}>
           <TelemetryPanel now={now} telemetry={telemetry} status={status} audioLevel={audioLevel} />
         </div>
 
-        {/* Center: Rotom Core & Radial Visualizer */}
+        {/* Center: Rotom Core & STT -> AI -> TTS Pipeline */}
         <section className="order-1 lg:order-2 flex flex-col items-center justify-center">
           <RotomCore
             status={status}
@@ -542,8 +762,14 @@ export default function Home() {
             cpu={telemetry.cpu}
             gpu={telemetry.gpu}
             neuralCore={neuralCore}
-            voiceLabel={voiceEnabled ? voiceSynth : "VOICE · MUTED"}
+            voiceLabel={voiceSynthLabel}
             onPoke={handlePoke}
+          />
+          <VoicePipelineBar
+            stage={pipelineStage}
+            metrics={pipelineMetrics}
+            sttEngine={voiceConfig.sttEngine}
+            ttsEngine={voiceConfig.ttsEngine}
           />
         </section>
 
@@ -553,21 +779,40 @@ export default function Home() {
             messages={messages}
             input={input}
             onInputChange={setInput}
-            onSend={sendMessage}
+            onSend={text => sendMessage(text)}
             onToggleMic={toggleMic}
+            onUploadAudio={handleUploadAudio}
             onToggleVoice={() => {
               stopAudioPlayback();
               setVoiceEnabled(v => !v);
             }}
+            onOpenVoiceConfig={() => setShowVoiceModal(true)}
             onClear={handleClear}
             status={status}
             micActive={micActive}
+            transcribing={transcribing}
             voiceEnabled={voiceEnabled}
-            micSupported={Boolean(speechCtor)}
+            sttEngine={voiceConfig.sttEngine}
+            ttsEngine={voiceConfig.ttsEngine}
             error={error}
           />
         </div>
       </main>
+
+      {showVoiceModal && (
+        <VoiceConfigModal
+          config={voiceConfig}
+          onClose={() => setShowVoiceModal(false)}
+          onSaved={next => {
+            setVoiceConfig(next);
+            setSubtitle(
+              next.ttsEngine === "gpt-sovits"
+                ? "GPT-SoVITS 한국어 로토무 음성 엔진으로 전환했다로토!"
+                : "기본 AI 음성 엔진으로 전환했다로토!"
+            );
+          }}
+        />
+      )}
     </div>
   );
 }

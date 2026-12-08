@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Mic, MicOff, Send, Trash2, Volume2, VolumeX, Sparkles } from "lucide-react";
+import { Mic, MicOff, Paperclip, Send, Sliders, Sparkles, Trash2, Volume2, VolumeX } from "lucide-react";
 import type { RotomMood, RotomStatus } from "./RotomCore";
 
 export type ChatMessage = {
@@ -15,12 +15,16 @@ type Props = {
   onInputChange: (v: string) => void;
   onSend: (text?: string) => void;
   onToggleMic: () => void;
+  onUploadAudio: (file: File) => void;
   onToggleVoice: () => void;
+  onOpenVoiceConfig: () => void;
   onClear: () => void;
   status: RotomStatus;
   micActive: boolean;
+  transcribing: boolean;
   voiceEnabled: boolean;
-  micSupported: boolean;
+  sttEngine: "server" | "browser";
+  ttsEngine: "gpt-sovits" | "gemini";
   error: string | null;
 };
 
@@ -37,23 +41,27 @@ export default function RotomConsole({
   onInputChange,
   onSend,
   onToggleMic,
+  onUploadAudio,
   onToggleVoice,
+  onOpenVoiceConfig,
   onClear,
   status,
   micActive,
+  transcribing,
   voiceEnabled,
-  micSupported,
+  sttEngine,
+  ttsEngine,
   error,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages, status]);
 
-  const busy = status === "thinking";
-  const listening = micActive;
+  const busy = status === "thinking" || transcribing;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -62,7 +70,7 @@ export default function RotomConsole({
   };
 
   return (
-    <aside className="rounded-md border border-cyan-400/30 bg-[#081220]/82 backdrop-blur-md flex flex-col h-[430px] lg:h-[600px] shadow-[inset_0_0_28px_rgba(56,242,255,0.06)] overflow-hidden">
+    <aside className="rounded-md border border-cyan-400/30 bg-[#081220]/82 backdrop-blur-md flex flex-col h-[440px] lg:h-[600px] shadow-[inset_0_0_28px_rgba(56,242,255,0.06)] overflow-hidden">
       {/* Header bar */}
       <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-cyan-400/20">
         <div className="flex items-center gap-2">
@@ -75,6 +83,20 @@ export default function RotomConsole({
           </span>
         </div>
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onOpenVoiceConfig}
+            aria-label="STT 및 GPT-SoVITS 음성 설정"
+            title="음성 엔진 설정 (STT / GPT-SoVITS)"
+            className={`px-2 py-1 rounded text-[11px] border flex items-center gap-1 cursor-pointer ${
+              ttsEngine === "gpt-sovits"
+                ? "border-orange-400/60 bg-orange-500/15 text-orange-100"
+                : "border-cyan-400/30 bg-cyan-950/40 text-cyan-200 hover:border-cyan-300"
+            }`}
+          >
+            <Sliders className="w-3 h-3" />
+            <span>{ttsEngine === "gpt-sovits" ? "SoVITS" : "엔진"}</span>
+          </button>
           <button
             type="button"
             onClick={onToggleVoice}
@@ -113,7 +135,7 @@ export default function RotomConsole({
           <div className="h-full flex flex-col justify-between py-1">
             <div className="rounded border border-cyan-400/25 bg-cyan-950/35 px-3 py-2.5 text-cyan-50/90">
               <div className="text-[11px] font-semibold text-orange-300 mb-1">ROTOM</div>
-              안녕하다로토! 네 컴퓨터에 이식된 로토무 시스템이다로토! 말로 부르거나 아래 질문을 눌러 보라로토~
+              안녕하다로토! 네 컴퓨터에 이식된 로토무 시스템이다로토! 마이크나 음성 파일로 말하면 STT→AI→TTS로 바로 답해 줄게로토~
             </div>
             <div>
               <div className="text-[11px] text-cyan-300/75 mb-2">바로 물어보기</div>
@@ -172,19 +194,49 @@ export default function RotomConsole({
 
       {/* Input & Voice Controls */}
       <form onSubmit={handleSubmit} className="p-3 border-t border-cyan-400/20 bg-[#060d18]/75">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={onToggleMic}
-            aria-label={listening ? "음성 인식 중지" : "마이크로 말하기"}
-            title={micSupported ? (listening ? "음성 인식 중지" : "마이크로 말하기") : "이 브라우저에서는 음성 인식이 제한돼요"}
-            className={`shrink-0 w-10 h-10 rounded-md border flex items-center justify-center cursor-pointer ${
-              listening
+            disabled={transcribing}
+            aria-label={micActive ? "녹음 중지하고 STT 전송" : "마이크로 말하기"}
+            title={
+              micActive
+                ? "눌러서 녹음 종료 및 STT 변환"
+                : sttEngine === "server"
+                ? "마이크 녹음 → AI STT 변환"
+                : "브라우저 실시간 음성인식"
+            }
+            className={`shrink-0 w-10 h-10 rounded-md border flex items-center justify-center cursor-pointer disabled:opacity-50 ${
+              micActive
                 ? "border-emerald-400 bg-emerald-500/25 text-emerald-200 shadow-[0_0_16px_rgba(74,222,128,0.45)] animate-pulse"
                 : "border-cyan-400/35 bg-[#0c1a2e] text-cyan-200 hover:border-cyan-300 hover:bg-cyan-400/15"
             }`}
           >
-            {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+            {micActive ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+          </button>
+
+          {/* Audio file upload for STT -> TTS testing */}
+          <input
+            ref={fileRef}
+            type="file"
+            accept="audio/*,.wav,.mp3,.webm,.m4a,.ogg"
+            className="hidden"
+            onChange={e => {
+              const file = e.target.files?.[0];
+              if (file) onUploadAudio(file);
+              e.target.value = "";
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => fileRef.current?.click()}
+            disabled={busy || micActive}
+            aria-label="음성 파일 올려서 STT 실행"
+            title="음성 파일(.wav/.mp3)로 STT→TTS 실행"
+            className="shrink-0 w-10 h-10 rounded-md border border-cyan-400/30 bg-[#0c1a2e] text-cyan-200/85 hover:border-cyan-300 hover:bg-cyan-400/15 flex items-center justify-center cursor-pointer disabled:opacity-40"
+          >
+            <Paperclip className="w-4 h-4" />
           </button>
 
           <label htmlFor="rotom-input" className="sr-only">
@@ -195,7 +247,13 @@ export default function RotomConsole({
             type="text"
             value={input}
             onChange={e => onInputChange(e.target.value)}
-            placeholder={listening ? "듣고 있다로토..." : "로토무에게 말 걸기..."}
+            placeholder={
+              transcribing
+                ? "음성을 글자로 바꾸는 중..."
+                : micActive
+                ? "녹음 중... 다시 누르면 전송"
+                : "로토무에게 말 걸기..."
+            }
             disabled={busy}
             className="flex-1 min-w-0 !min-h-[40px] px-3 py-2 rounded-md !bg-[#0c1a2e] !border-cyan-400/30 !text-cyan-50 placeholder:!text-cyan-300/45 text-sm focus-visible:!border-cyan-300"
           />
@@ -211,7 +269,11 @@ export default function RotomConsole({
         </div>
         <div className="mt-1.5 flex items-center justify-between text-[10px] text-cyan-300/55">
           <span>AI가 답해요. 틀릴 수 있어요.</span>
-          {listening && <span className="text-emerald-300">마이크 입력 중...</span>}
+          {transcribing ? (
+            <span className="text-cyan-300">AI STT 변환 중...</span>
+          ) : micActive ? (
+            <span className="text-emerald-300">녹음 중 · 다시 누르면 전송</span>
+          ) : null}
         </div>
       </form>
     </aside>

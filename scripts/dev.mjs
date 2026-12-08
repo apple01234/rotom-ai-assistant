@@ -18,7 +18,13 @@ const run = (cmd, args) => {
 
 function projectSecrets() {
   const vars = {};
-  for (const key of ["BAZE_API_BASE", "BAZE_API_KEY"]) {
+  for (const key of [
+    "BAZE_API_BASE",
+    "BAZE_API_KEY",
+    "GPT_SOVITS_URL",
+    "GPT_SOVITS_REF_AUDIO",
+    "GPT_SOVITS_PROMPT_TEXT",
+  ]) {
     if (process.env[key]) vars[key] = process.env[key];
   }
   if (!existsSync(SECRETS)) return vars;

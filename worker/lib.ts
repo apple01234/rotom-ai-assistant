@@ -7,6 +7,9 @@ export type Bindings = {
   ADMIN_TOKEN?: string;
   BAZE_API_KEY?: string;
   BAZE_API_BASE?: string;
+  GPT_SOVITS_URL?: string;
+  GPT_SOVITS_REF_AUDIO?: string;
+  GPT_SOVITS_PROMPT_TEXT?: string;
 };
 
 /** 문자열만 받고, 앞뒤 공백을 자르고, 길이를 제한한다. 문자열이 아니면 "". */
