@@ -1,0 +1,13 @@
+{
+  "gpt_sovits_dir": "/path/to/GPT-SoVITS",
+  "python_bin": "python",
+  "host": "127.0.0.1",
+  "port": 9880,
+  "gpt_weights": "GPT_weights_v2/rotom_ko-e15.ckpt",
+  "sovits_weights": "SoVITS_weights_v2/rotom_ko_e8_s120.pth",
+  "ref_audio_path": "gpt-sovits/ref/rotom_ko_ref.wav",
+  "prompt_text": "안녕하다로토! 네 컴퓨터에 이식된 로토무 시스템이다로토!",
+  "prompt_lang": "ko",
+  "text_lang": "ko",
+  "speed_factor": 1.08
+}
