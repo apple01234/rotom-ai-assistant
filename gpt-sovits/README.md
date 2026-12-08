@@ -61,7 +61,17 @@ GPT-SoVITS 폴더에서 `go-webui.bat`(Windows) 또는 `python webui.py`(Linux)�
      - TTS 엔진: **GPT-SoVITS (한국어 로토무)** 선택
      - 주소: `http://127.0.0.1:9880`
      - 기본 참조 음성(`ref_audio_path`)·대사(`prompt_text`) 입력, 필요하면 **감정별 참조 음성(`happy` / `playful` / `curious` / `alert`)**도 함께 등록 → **연결 테스트** → **설정 저장**
-   - **웹 배포/미리보기에서 내 PC 서버로 연결 시**: Cloudflare Quick Tunnel로 HTTPS 주소를 발급받아 위 주소 칸에 입력합니다.
-     ```bash
-     cloudflared tunnel --url http://127.0.0.1:9880
-     ```
+    - **웹 배포/미리보기에서 내 PC 서버로 연결 시**: Cloudflare Quick Tunnel로 HTTPS 주소를 발급받아 위 주소 칸에 입력합니다.
+      ```bash
+      cloudflared tunnel --url http://127.0.0.1:9880
+      ```
+
+---
+
+## 5. Windows 자동 실행 & EXE 파일로 쓰기 (웹 없이 단독 실행 가능)
+- **가장 빠른 방법 (`RotomLauncher.exe`)**:
+  - GitHub 저장소의 **Actions → Build Windows RotomLauncher EXE**에서 자동 빌드된 `RotomLauncher-Windows-EXE` 아티팩트(`RotomLauncher.exe`)를 내려받아 실행하거나, 내 PC에서 `launcher/build_exe.bat`을 더블클릭해 직접 `.exe`를 만들 수 있습니다.
+  - `.exe` 안에는 고정 로토무 참조 음성 5종(기본 + 감정 4종)이 내장되어 있습니다.
+  - 실행하면 PC의 `GPT-SoVITS` 폴더(`api_v2.py`)와 내장 `runtime/python.exe`를 자동 탐색해 서버를 켜고, 웹 브라우저 없이 EXE 창 안에서 바로 한국어 문장을 로토무 목소리로 합성·재생할 수 있습니다.
+  - **Windows 부팅 시 자동 실행** 체크박스를 켜면 PC를 켤 때 GPT-SoVITS가 자동으로 실행됩니다.
+- **배치 파일로 바로 실행**: 저장소 최상단의 `ROTOM_자동실행.bat`을 더블클릭해도 바로 런처가 열립니다.

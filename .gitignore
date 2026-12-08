@@ -8,3 +8,8 @@ dist
 !.env.example
 __pycache__/
 *.pyc
+launcher/build/
+launcher/dist/
+launcher/*.spec
+gpt-sovits/rotom_tts_config.json
+gpt-sovits/test_rotom_out.wav
