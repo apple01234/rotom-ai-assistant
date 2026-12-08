@@ -11,5 +11,5 @@
   - `rotom_messages` 표에 대화 기록과 표정 상태 저장.
   - `settings` 표의 `rotom_voice_config` 키에 STT/GPT-SoVITS 음성 설정 저장.
 - **로컬 GPT-SoVITS 학습 키트(`gpt-sovits/`)**: 사용자가 첨부한 한국어 로토무 보컬(`audio_vocals_.wav`)을 32kHz 모노 참조 클립(`rotom_ko_ref.wav`, 감정별 4종)과 학습 데이터셋(`dataset/wavs/`, `rotom_ko.list`)으로 분리해 TTS 기본 고정 목소리로 등록함. `public/rotom-ref-voice.wav`로 화면에서 원본 미리듣기 가능.
-- **Windows 자동 실행 데스크톱 런처(`launcher/rotom_launcher.py`, `ROTOM_자동실행.bat`, `launcher/build_exe.bat`)**: 내 PC의 GPT-SoVITS를 자동 탐지·실행하고 고정 로토무 음성(기본+감정 4종)을 내장해 웹 없이 바로 말하기, Windows 부팅 시 자동 실행 등록, 선택 시 ROTOM HUD 앱 창 실행 지원. GitHub Actions(`.github/workflows/build-windows-exe.yml`)에서 `RotomLauncher.exe` 자동 빌드.
+- **Windows 자동 실행 데스크톱 런처(`launcher/rotom_launcher.py`, `ROTOM_자동실행.bat`, `launcher/build_exe.bat`)**: 내 PC의 GPT-SoVITS를 자동 탐지·실행하고 고정 로토무 음성(기본+감정 4종)을 내장. EXE 창 안에서 마이크 음성 질문(Whisper API / Windows 내장 음성 인식) + 로토무 AI 대화(로컬 Ollama / OpenAI / Gemini) + 감정별 자동 음성 재생, 문장 직접 읽기, Windows 부팅 시 자동 실행 지원. GitHub Actions(`.github/workflows/build-windows-exe.yml`)에서 `RotomLauncher.exe` 자동 빌드.
 - **GitHub 저장소**: `https://github.com/apple01234/rotom-ai-assistant` (공개 저장소, 후속 기능은 PR로 관리).
