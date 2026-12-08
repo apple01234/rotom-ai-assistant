@@ -1,1684 +1,1221 @@
 #!/usr/bin/env python3
 """
-ROTOM SYSTEM — GPT-SoVITS 자동 실행 & 로토무 AI 음성 비서 데스크톱 런처
-- Windows EXE(PyInstaller) 또는 Python 스크립트로 바로 실행 가능
-- 내 PC의 GPT-SoVITS 폴더와 runtime/python.exe를 자동 탐색해 api_v2.py 자동 기동
-- 첨부한 한국어 로토무 고정 참조 음성(기본 + 감정 4종) 내장 및 자동 연결
-- 웹 브라우저 없이 EXE 안에서 마이크 음성 질문(STT) / 채팅 → 로토무 AI 응답 → 감정별 GPT-SoVITS 발화까지 원스톱 실행
-- 로컬 Ollama(무료·키 없음) 또는 OpenAI 호환 AI API 선택 지원
+ROTOM SYSTEM v2.0 — Windows 데스크톱 AI 비서 (GPT-SoVITS 필수 자동 설치 게이트 + 로토무 Cyber-HUD + BAZE AI API)
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
-import re
-import shutil
-import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
-import webbrowser
 from pathlib import Path
 from typing import Callable
 
-IS_WINDOWS = os.name == "nt"
+# Ensure sibling modules in launcher/ are importable both as script and PyInstaller bundle
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
 
-APP_NAME = "ROTOM SYSTEM · 데스크톱 AI 음성 비서"
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 9880
-HUD_PORT = 5173
+import rotom_core as core  # noqa: E402
 
-PINNED_EMOTIONS: dict[str, dict[str, str]] = {
-    "default": {
-        "label": "기본 로토무",
-        "file": "rotom_ko_ref.wav",
-        "prompt": "자, 얘들아, 이번 포켓 문제는 바로 내가 낼 거다로토! 오늘 이야기에서 나랑 싸우는 상대는 누굴까로토?",
-    },
-    "happy": {
-        "label": "신남",
-        "file": "rotom_ko_happy.wav",
-        "prompt": "자, 얘들아, 이번 포켓 문제는 바로 내가 낼 거다로토!",
-    },
-    "curious": {
-        "label": "호기심",
-        "file": "rotom_ko_curious.wav",
-        "prompt": "오늘 이야기에서 나랑 싸우는 상대는 누굴까로토?",
-    },
-    "playful": {
-        "label": "장난",
-        "file": "rotom_ko_playful.wav",
-        "prompt": "지우, 키아웨, 나몰빼미, 피카츄. 정답은 마지막에 알려 줄게로토!",
-    },
-    "alert": {
-        "label": "긴급",
-        "file": "rotom_ko_alert.wav",
-        "prompt": "난 잘못한 거 없다로토! 두 번째 시즌 제6화, 인어 목걸이 사건에선",
-    },
-}
+APP_TITLE = "ROTOM SYSTEM · PERSONAL DESKTOP ASSISTANT"
+WEEKDAYS_KO = ["월", "화", "수", "목", "금", "토", "일"]
 
-PERSONA_GUIDANCE: dict[str, tuple[str, str]] = {
-    "classic": (
-        "기본 장난꾸러기",
-        "성격은 호기심 많고 장난기 넘치면서도 컴퓨터·코딩·일상 질문에 똑똑하고 친절하게 답해. 문장 끝을 주로 '~로토!', '~로토?', '~로토~'로 경쾌하게 마무리해.",
-    ),
-    "tech": (
-        "시스템 분석가",
-        "성격은 침착하고 정밀한 AI 시스템 분석가 로토무야. 핵심 정보를 간결하고 논리적으로 브리핑하되, 문장 끝에 가볍게 '~로토.' 또는 '~로토!'를 붙여 개성을 유지해.",
-    ),
-    "cute": (
-        "다정한 파트너",
-        "성격은 사용자를 진심으로 응원하는 다정하고 발랄한 파트너 로토무야. 따뜻하고 애교 섞인 말투로 격려하며 문장 끝을 '~로토~', '~로토!'로 부드럽게 마무리해.",
-    ),
-}
 
-AI_PRESETS: dict[str, dict[str, str]] = {
-    "ollama": {
-        "label": "로컬 Ollama (무료·키 불필요)",
-        "base_url": "http://127.0.0.1:11434/v1",
-        "model": "qwen2.5:7b",
-        "stt_url": "",
-        "stt_model": "whisper-1",
-    },
-    "openai": {
-        "label": "OpenAI (GPT + Whisper STT)",
-        "base_url": "https://api.openai.com/v1",
-        "model": "gpt-4o-mini",
-        "stt_url": "https://api.openai.com/v1",
-        "stt_model": "whisper-1",
-    },
-    "gemini": {
-        "label": "Google Gemini (OpenAI 호환)",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "model": "gemini-2.5-flash",
-        "stt_url": "",
-        "stt_model": "whisper-1",
-    },
-}
+def format_bytes(n: int) -> str:
+    if n >= 1024 ** 3:
+        return f"{n / (1024 ** 3):.2f} GB"
+    if n >= 1024 ** 2:
+        return f"{n / (1024 ** 2):.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{n} B"
 
 
-def build_rotom_system_prompt(style: str) -> str:
-    _, guidance = PERSONA_GUIDANCE.get(style, PERSONA_GUIDANCE["classic"])
-    return "\n".join(
-        [
-            "너는 사용자의 컴퓨터에 이식된 포켓몬 로토무 AI 데스크톱 비서 'ROTOM SYSTEM'이야.",
-            guidance,
-            "한국어로 자연스럽게 말하고, 소리 내어 읽기 좋게 1~3문장으로 또렷하게 답해.",
-            "마크다운 기호(**, *, #, -, 백틱, 번호 목록)는 절대 쓰지 말고 평문으로만 답해.",
-            "답변 맨 앞에 감정을 나타내는 태그 하나만 대괄호로 붙여: [HAPPY], [PLAYFUL], [CURIOUS], [ALERT] 중 하나.",
-            "예시: [HAPPY] 반갑다로토! 오늘도 컴퓨터 상태는 아주 쾌적하다로토!",
-        ]
-    )
-
-
-def parse_emotion_and_text(raw: str) -> tuple[str, str]:
-    text = (raw or "").strip()
-    m = re.match(r"^\s*\[([A-Za-z]+)\]\s*", text)
-    mood = "default"
-    if m:
-        cand = m.group(1).lower()
-        if cand in ("happy", "proud"):
-            mood = "happy"
-        elif cand in ("curious", "thinking"):
-            mood = "curious"
-        elif cand == "playful":
-            mood = "playful"
-        elif cand == "alert":
-            mood = "alert"
-        text = text[m.end() :].strip()
-    text = re.sub(r"[*#`]", "", text).strip()
-    return mood, text
-
-
-def get_app_data_dir() -> Path:
-    if IS_WINDOWS:
-        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    d = base / "RotomSystem"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-def get_bundle_base() -> Path:
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        return Path(getattr(sys, "_MEIPASS"))
-    return Path(__file__).resolve().parent.parent
-
-
-def get_runtime_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent.parent
-
-
-def find_project_root() -> Path | None:
-    candidates = [
-        get_runtime_dir(),
-        get_runtime_dir().parent,
-        Path.cwd(),
-        Path.cwd().parent,
-    ]
-    for c in candidates:
-        if (c / "package.json").exists() and (c / "gpt-sovits").exists():
-            return c.resolve()
-    return None
-
-
-def ensure_pinned_refs(project_root: Path | None) -> Path:
-    """고정 로토무 참조 음성 폴더를 확보한다 (저장소 내 폴더 우선, 없으면 EXE 내장 파일 추출)."""
-    if project_root and (project_root / "gpt-sovits" / "ref" / "rotom_ko_ref.wav").exists():
-        return (project_root / "gpt-sovits" / "ref").resolve()
-
-    target_dir = get_app_data_dir() / "ref"
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    bundle_sources = [
-        get_bundle_base() / "rotom_ref",
-        get_bundle_base() / "gpt-sovits" / "ref",
-        get_runtime_dir() / "gpt-sovits" / "ref",
-    ]
-    for src_dir in bundle_sources:
-        if not src_dir.exists():
-            continue
-        for wav in src_dir.glob("rotom_ko_*.wav"):
-            dst = target_dir / wav.name
-            if not dst.exists() or dst.stat().st_size != wav.stat().st_size:
-                shutil.copy2(wav, dst)
-        if (target_dir / "rotom_ko_ref.wav").exists():
-            break
-
-    return target_dir.resolve()
-
-
-def detect_gpt_sovits_dir(project_root: Path | None) -> str:
-    """내 PC에 설치된 GPT-SoVITS 폴더(api_v2.py 포함)를 자동으로 탐색한다."""
-    search_roots: list[Path] = []
-    if project_root:
-        search_roots.extend([project_root, project_root.parent])
-    search_roots.extend([get_runtime_dir(), get_runtime_dir().parent, Path.home()])
-    for sub in ("Desktop", "Downloads", "Documents", "AI", "Projects"):
-        p = Path.home() / sub
-        if p.exists():
-            search_roots.append(p)
-    if IS_WINDOWS:
-        for drive in ("C:\\", "D:\\", "E:\\"):
-            dp = Path(drive)
-            if dp.exists():
-                search_roots.append(dp)
-
-    seen: set[str] = set()
-    for root in search_roots:
-        for direct in (root, root / "GPT-SoVITS"):
-            key = str(direct).lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            if (direct / "api_v2.py").exists():
-                return str(direct.resolve())
-        try:
-            for child in root.iterdir():
-                if not child.is_dir():
-                    continue
-                name_low = child.name.lower()
-                if "gpt-sovits" in name_low or "gptsovits" in name_low or "sovits" in name_low:
-                    if (child / "api_v2.py").exists():
-                        return str(child.resolve())
-                    nested = child / "GPT-SoVITS"
-                    if (nested / "api_v2.py").exists():
-                        return str(nested.resolve())
-        except OSError:
-            continue
-    return ""
-
-
-def detect_sovits_python(sovits_dir: str) -> str:
-    """GPT-SoVITS 통합 팩의 내장 runtime/python.exe 또는 가상환경 python을 찾는다."""
-    if sovits_dir:
-        base = Path(sovits_dir)
-        candidates = [
-            base / "runtime" / "python.exe",
-            base / "venv" / "Scripts" / "python.exe",
-            base / ".venv" / "Scripts" / "python.exe",
-            base / "conda" / "python.exe",
-            base / "runtime" / "bin" / "python",
-            base / "venv" / "bin" / "python",
-            base / ".venv" / "bin" / "python",
-        ]
-        for c in candidates:
-            if c.exists():
-                return str(c.resolve())
-    found = shutil.which("python") or shutil.which("python3")
-    if found:
-        return found
-    return sys.executable if not getattr(sys, "frozen", False) else "python"
-
-
-def detect_rotom_weights(sovits_dir: str) -> tuple[str, str]:
-    """GPT-SoVITS 폴더 안에 학습된 로토무 가중치(rotom*.ckpt / .pth)가 있으면 자동 선택한다."""
-    if not sovits_dir:
-        return "", ""
-    base = Path(sovits_dir)
-    gpt_w = ""
-    sovits_w = ""
-    for folder in ("GPT_weights_v2", "GPT_weights_v2Pro", "GPT_weights_v3", "GPT_weights"):
-        d = base / folder
-        if d.exists():
-            matches = sorted(d.glob("*rotom*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if matches:
-                gpt_w = str(matches[0].relative_to(base))
-                break
-    for folder in ("SoVITS_weights_v2", "SoVITS_weights_v2Pro", "SoVITS_weights_v3", "SoVITS_weights"):
-        d = base / folder
-        if d.exists():
-            matches = sorted(d.glob("*rotom*.pth"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if matches:
-                sovits_w = str(matches[0].relative_to(base))
-                break
-    return gpt_w, sovits_w
-
-
-def get_config_path(project_root: Path | None) -> Path:
-    if project_root and (project_root / "gpt-sovits").exists():
-        return project_root / "gpt-sovits" / "rotom_tts_config.json"
-    return get_app_data_dir() / "rotom_tts_config.json"
-
-
-def load_or_init_config(project_root: Path | None, ref_dir: Path) -> dict:
-    cfg_path = get_config_path(project_root)
-    cfg: dict = {}
-    if cfg_path.exists():
-        try:
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except Exception:
-            cfg = {}
-
-    detected_dir = cfg.get("gpt_sovits_dir", "")
-    if not detected_dir or detected_dir.startswith("/path/to/") or not Path(detected_dir).exists():
-        detected_dir = detect_gpt_sovits_dir(project_root)
-
-    py_bin = cfg.get("python_bin", "")
-    if not py_bin or py_bin == "python":
-        py_bin = detect_sovits_python(detected_dir)
-
-    gpt_w = cfg.get("gpt_weights", "")
-    sovits_w = cfg.get("sovits_weights", "")
-    if detected_dir:
-        auto_g, auto_s = detect_rotom_weights(detected_dir)
-        if not gpt_w or not (Path(detected_dir) / gpt_w).exists():
-            gpt_w = auto_g
-        if not sovits_w or not (Path(detected_dir) / sovits_w).exists():
-            sovits_w = auto_s
-
-    default_ref = str((ref_dir / "rotom_ko_ref.wav").resolve())
-    emotion_refs = {}
-    for key in ("happy", "curious", "playful", "alert"):
-        meta = PINNED_EMOTIONS[key]
-        emotion_refs[key] = {
-            "ref_audio_path": str((ref_dir / meta["file"]).resolve()),
-            "prompt_text": meta["prompt"],
-        }
-
-    merged = {
-        "gpt_sovits_dir": detected_dir,
-        "python_bin": py_bin,
-        "host": cfg.get("host", DEFAULT_HOST),
-        "port": int(cfg.get("port", DEFAULT_PORT)),
-        "gpt_weights": gpt_w,
-        "sovits_weights": sovits_w,
-        "ref_audio_path": default_ref,
-        "prompt_text": PINNED_EMOTIONS["default"]["prompt"],
-        "emotion_refs": emotion_refs,
-        "prompt_lang": "ko",
-        "text_lang": "ko",
-        "speed_factor": float(cfg.get("speed_factor", 1.05)),
-        "auto_start_on_open": bool(cfg.get("auto_start_on_open", True)),
-        "launch_hud_app": bool(cfg.get("launch_hud_app", False)),
-        # AI Chat + STT settings (saved only on user's local PC)
-        "persona_style": cfg.get("persona_style", "classic"),
-        "ai_base_url": cfg.get("ai_base_url", AI_PRESETS["ollama"]["base_url"]),
-        "ai_api_key": cfg.get("ai_api_key", ""),
-        "ai_model": cfg.get("ai_model", AI_PRESETS["ollama"]["model"]),
-        "stt_mode": cfg.get("stt_mode", "api"),  # "api" (Whisper OpenAI-compatible) | "windows"
-        "stt_base_url": cfg.get("stt_base_url", ""),
-        "stt_model": cfg.get("stt_model", "whisper-1"),
-        "auto_speak_replies": bool(cfg.get("auto_speak_replies", True)),
-    }
-    save_config(cfg_path, merged)
-    return merged
-
-
-def save_config(cfg_path: Path, cfg: dict) -> None:
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def http_get(url: str, timeout: float = 10.0) -> tuple[int, bytes]:
-    req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status, resp.read()
-
-
-def http_post_json(
-    url: str,
-    payload: dict,
-    headers: dict[str, str] | None = None,
-    timeout: float = 45.0,
-) -> tuple[int, bytes]:
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req_headers = {"Content-Type": "application/json; charset=utf-8"}
-    if headers:
-        req_headers.update(headers)
-    req = urllib.request.Request(url, data=data, method="POST", headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status, resp.read()
-
-
-def http_post_multipart(
-    url: str,
-    fields: dict[str, str],
-    file_field: str,
-    file_path: Path,
-    mime_type: str = "audio/wav",
-    headers: dict[str, str] | None = None,
-    timeout: float = 45.0,
-) -> tuple[int, bytes]:
-    """외부 패키지 없이 순수 표준 라이브러리로 multipart/form-data WAV 업로드를 보낸다."""
-    boundary = f"----RotomBoundary{uuid.uuid4().hex}"
-    chunks: list[bytes] = []
-    for key, val in fields.items():
-        chunks.append(f"--{boundary}\r\n".encode("utf-8"))
-        chunks.append(f'Content-Disposition: form-data; name="{key}"\r\n\r\n'.encode("utf-8"))
-        chunks.append(f"{val}\r\n".encode("utf-8"))
-
-    file_bytes = file_path.read_bytes()
-    chunks.append(f"--{boundary}\r\n".encode("utf-8"))
-    chunks.append(
-        f'Content-Disposition: form-data; name="{file_field}"; filename="{file_path.name}"\r\n'.encode("utf-8")
-    )
-    chunks.append(f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8"))
-    chunks.append(file_bytes)
-    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
-    body = b"".join(chunks)
-
-    req_headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
-    if headers:
-        req_headers.update(headers)
-    req = urllib.request.Request(url, data=body, method="POST", headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status, resp.read()
-
-
-def is_http_alive(base_url: str) -> bool:
-    try:
-        http_get(f"{base_url}/", timeout=1.5)
-        return True
-    except urllib.error.HTTPError:
-        return True
-    except Exception:
-        return False
-
-
-def terminate_process_tree(proc: subprocess.Popen | None) -> None:
-    if proc is None or proc.poll() is not None:
-        return
-    try:
-        if IS_WINDOWS:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-        else:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-    except Exception:
-        pass
-
-
-def play_wav_file(wav_path: Path) -> None:
-    if IS_WINDOWS:
-        import winsound
-
-        winsound.PlaySound(str(wav_path), winsound.SND_FILENAME | winsound.SND_ASYNC)
-        return
-    for cmd in (["aplay", str(wav_path)], ["paplay", str(wav_path)], ["afplay", str(wav_path)]):
-        if shutil.which(cmd[0]):
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return
-
-
-def open_desktop_app_window(url: str) -> None:
-    if IS_WINDOWS:
-        candidates = [
-            Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Microsoft/Edge/Application/msedge.exe",
-            Path(os.environ.get("PROGRAMFILES", "")) / "Microsoft/Edge/Application/msedge.exe",
-            Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
-            Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
-        ]
-        for exe in candidates:
-            if exe.exists():
-                subprocess.Popen([str(exe), f"--app={url}", "--window-size=1400,880"])
-                return
-    webbrowser.open(url)
-
-
-def get_startup_bat_path() -> Path | None:
-    if not IS_WINDOWS:
-        return None
-    appdata = os.environ.get("APPDATA")
-    if not appdata:
-        return None
-    return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "RotomGPTSoVITS_AutoStart.bat"
-
-
-def toggle_windows_startup(enable: bool) -> tuple[bool, str]:
-    bat_path = get_startup_bat_path()
-    if bat_path is None:
-        return False, "Windows 환경에서만 시작 프로그램 등록을 지원해요."
-    if not enable:
-        if bat_path.exists():
-            bat_path.unlink()
-        return True, "Windows 시작 시 자동 실행을 해제했어요."
-
-    if getattr(sys, "frozen", False):
-        cmd_line = f'start "" "{sys.executable}" --auto'
-    else:
-        cmd_line = f'start "" "{sys.executable}" "{Path(__file__).resolve()}" --auto'
-
-    bat_path.parent.mkdir(parents=True, exist_ok=True)
-    bat_path.write_text(f"@echo off\r\nchcp 65001 >nul\r\n{cmd_line}\r\n", encoding="utf-8")
-    return True, f"Windows 시작 시 자동 실행에 등록했어요: {bat_path.name}"
-
-
-class WindowsMicRecorder:
-    """Windows 기본 내장 winmm.dll(MCI)로 추가 설치 없이 16kHz 모노 WAV 마이크 녹음."""
-
-    def __init__(self) -> None:
-        self.recording = False
-        self._alias = "rotom_mic_rec"
-
-    def _mci(self, cmd: str) -> None:
-        if not IS_WINDOWS:
-            raise RuntimeError("마이크 직접 녹음은 Windows EXE에서 동작해요.")
-        import ctypes
-
-        winmm = ctypes.windll.winmm
-        buf = ctypes.create_unicode_buffer(512)
-        err = winmm.mciSendStringW(cmd, buf, 512, 0)
-        if err != 0:
-            err_buf = ctypes.create_unicode_buffer(512)
-            winmm.mciGetErrorStringW(err, err_buf, 512)
-            raise RuntimeError(err_buf.value or f"MCI 오류 코드 {err}")
-
-    def start(self) -> None:
-        if self.recording:
-            return
-        try:
-            self._mci(f"close {self._alias}")
-        except Exception:
-            pass
-        self._mci(f"open new type waveaudio alias {self._alias}")
-        self._mci(f"set {self._alias} time format ms bitspersample 16 channels 1 samplespersec 16000")
-        self._mci(f"record {self._alias}")
-        self.recording = True
-
-    def stop_and_save(self, out_path: Path) -> Path:
-        if not self.recording:
-            raise RuntimeError("녹음 중이 아니에요.")
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        if out_path.exists():
-            out_path.unlink()
-        try:
-            self._mci(f"stop {self._alias}")
-            self._mci(f'save {self._alias} "{out_path}"')
-        finally:
-            try:
-                self._mci(f"close {self._alias}")
-            except Exception:
-                pass
-            self.recording = False
-        if not out_path.exists() or out_path.stat().st_size < 200:
-            raise RuntimeError("녹음된 소리가 너무 짧아요. 마이크가 연결돼 있는지 확인해 주세요.")
-        return out_path
-
-
-def windows_speech_recognize_once(timeout_sec: int = 12) -> str:
-    """Windows 기본 Speech Recognition으로 한 문장을 인식한다 (API 키 없을 때 폴백)."""
-    if not IS_WINDOWS:
-        raise RuntimeError("Windows 내장 음성 인식은 Windows PC에서만 동작해요.")
-    ps_script = (
-        "Add-Type -AssemblyName System.Speech; "
-        "$rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine; "
-        "$rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); "
-        "$rec.SetInputToDefaultAudioDevice(); "
-        "$res = $rec.Recognize([TimeSpan]::FromSeconds(" + str(timeout_sec) + ")); "
-        "if ($res -ne $null) { [Console]::OutputEncoding = [Text.Encoding]::UTF8; Write-Output $res.Text }"
-    )
-    proc = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", ps_script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_sec + 8,
-        creationflags=0x08000000,
-        check=False,
-    )
-    text = (proc.stdout or "").strip()
-    if not text:
-        err = (proc.stderr or "").strip()
-        raise RuntimeError(
-            "Windows 내장 음성 인식에서 문장을 받지 못했어요. 한국어 음성 팩이 없다면 설정에서 Whisper STT 주소를 사용해 주세요."
-            + (f" ({err[:120]})" if err else "")
-        )
-    return text
-
-
-class RotomServiceController:
-    def __init__(self, log_fn: Callable[[str], None]):
-        self.log = log_fn
-        self.sovits_proc: subprocess.Popen | None = None
-        self.hud_proc: subprocess.Popen | None = None
-        self.chat_history: list[dict[str, str]] = []
-
-    def _pipe_logs(self, prefix: str, proc: subprocess.Popen) -> None:
-        if proc.stdout is None:
-            return
-        for raw in proc.stdout:
-            line = raw.rstrip()
-            if line:
-                self.log(f"[{prefix}] {line}")
-
-    def start_sovits(self, cfg: dict) -> bool:
-        host = cfg.get("host", DEFAULT_HOST)
-        port = int(cfg.get("port", DEFAULT_PORT))
-        base_url = f"http://{host}:{port}"
-
-        if is_http_alive(base_url):
-            self.log(f"GPT-SoVITS 서버가 이미 실행 중이에요 ({base_url}). 바로 연결할게요.")
-        else:
-            sovits_dir = Path(cfg.get("gpt_sovits_dir", "")).expanduser()
-            api_script = sovits_dir / "api_v2.py"
-            if not cfg.get("gpt_sovits_dir") or not api_script.exists():
-                self.log("[안내] GPT-SoVITS 폴더(api_v2.py)를 설정 탭에서 먼저 지정해 주세요.")
-                return False
-
-            py_bin = cfg.get("python_bin") or detect_sovits_python(str(sovits_dir))
-            cmd = [py_bin, str(api_script), "-a", host, "-p", str(port)]
-            self.log(f"GPT-SoVITS 자동 실행 중: {' '.join(cmd)}")
-
-            creationflags = 0x08000000 if IS_WINDOWS else 0
-            try:
-                self.sovits_proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(sovits_dir),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=creationflags,
-                )
-            except Exception as exc:
-                self.log(f"[오류] GPT-SoVITS 실행 실패: {exc}")
-                return False
-
-            threading.Thread(
-                target=self._pipe_logs,
-                args=("SoVITS", self.sovits_proc),
-                daemon=True,
-            ).start()
-
-            self.log("GPT-SoVITS 서버가 열리기를 기다리는 중... (최대 90초)")
-            for _ in range(90):
-                if self.sovits_proc.poll() is not None:
-                    self.log("[오류] GPT-SoVITS가 준비 전에 종료됐어요. 로그를 확인해 주세요.")
-                    return False
-                if is_http_alive(base_url):
-                    break
-                time.sleep(1.0)
-            else:
-                self.log("[오류] 90초 안에 GPT-SoVITS 응답이 오지 않았어요.")
-                return False
-
-            self.log(f"GPT-SoVITS 서버 준비 완료! ({base_url})")
-
-        gpt_w = (cfg.get("gpt_weights") or "").strip()
-        sovits_w = (cfg.get("sovits_weights") or "").strip()
-        if gpt_w:
-            try:
-                q = urllib.parse.urlencode({"weights_path": gpt_w})
-                status, _ = http_get(f"{base_url}/set_gpt_weights?{q}", timeout=30.0)
-                self.log(f"GPT 로토무 가중치 적용 완료 ({status}): {gpt_w}")
-            except Exception as exc:
-                self.log(f"[참고] GPT 가중치 적용 건너뜀 (기본 v2 + 고정 참조 음성 사용): {exc}")
-        if sovits_w:
-            try:
-                q = urllib.parse.urlencode({"weights_path": sovits_w})
-                status, _ = http_get(f"{base_url}/set_sovits_weights?{q}", timeout=30.0)
-                self.log(f"SoVITS 로토무 가중치 적용 완료 ({status}): {sovits_w}")
-            except Exception as exc:
-                self.log(f"[참고] SoVITS 가중치 적용 건너뜀 (기본 v2 + 고정 참조 음성 사용): {exc}")
-
-        return True
-
-    def transcribe_audio(self, cfg: dict, wav_path: Path) -> str:
-        """녹음된 WAV를 OpenAI 호환 Whisper STT 엔드포인트로 텍스트 변환한다."""
-        stt_base = (cfg.get("stt_base_url") or cfg.get("ai_base_url") or "").strip().rstrip("/")
-        if not stt_base:
-            raise RuntimeError("음성 인식(STT) 주소가 비어 있어요. 설정 탭에서 확인해 주세요.")
-
-        endpoint = stt_base if stt_base.endswith("/audio/transcriptions") else f"{stt_base}/audio/transcriptions"
-        headers: dict[str, str] = {}
-        api_key = (cfg.get("ai_api_key") or "").strip()
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-
-        status, body = http_post_multipart(
-            endpoint,
-            fields={
-                "model": (cfg.get("stt_model") or "whisper-1").strip(),
-                "language": "ko",
-            },
-            file_field="file",
-            file_path=wav_path,
-            headers=headers,
-            timeout=45.0,
-        )
-        if status >= 400:
-            raise RuntimeError(f"STT 요청 오류 (HTTP {status})")
-        parsed = json.loads(body.decode("utf-8", errors="replace"))
-        text = (parsed.get("text") or "").strip()
-        if not text:
-            raise RuntimeError("음성을 글자로 바꾸지 못했어요. 조금 더 또렷하게 말해 주세요.")
-        return text
-
-    def ask_rotom_ai(self, cfg: dict, user_message: str) -> tuple[str, str]:
-        """OpenAI 호환 AI(Ollama 로컬 / OpenAI / Gemini)에 질문하고 (감정, 로토무 대사)를 받는다."""
-        base = (cfg.get("ai_base_url") or "").strip().rstrip("/")
-        model = (cfg.get("ai_model") or "").strip()
-        if not base or not model:
-            raise RuntimeError("AI 주소와 모델 이름을 설정 탭에서 먼저 입력해 주세요.")
-
-        endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
-        headers: dict[str, str] = {}
-        api_key = (cfg.get("ai_api_key") or "").strip()
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-
-        style = cfg.get("persona_style", "classic")
-        messages = [
-            {"role": "system", "content": build_rotom_system_prompt(style)},
-            *self.chat_history[-12:],
-            {"role": "user", "content": user_message},
-        ]
-
-        try:
-            status, body = http_post_json(
-                endpoint,
-                {
-                    "model": model,
-                    "messages": messages,
-                    "temperature": 0.6 if style == "tech" else 0.85,
-                    "max_tokens": 350,
-                    "stream": False,
-                },
-                headers=headers,
-                timeout=60.0,
-            )
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", errors="replace")[:180]
-            raise RuntimeError(f"AI 응답 오류 (HTTP {e.code}): {detail}") from e
-        except Exception as e:
-            raise RuntimeError(
-                f"AI 서버({base})에 연결하지 못했어요. Ollama가 켜져 있는지 또는 API 키·주소를 확인해 주세요. ({e})"
-            ) from e
-
-        if status >= 400:
-            raise RuntimeError(f"AI 요청 실패 (HTTP {status})")
-
-        data = json.loads(body.decode("utf-8", errors="replace"))
-        raw_reply = (
-            data.get("choices", [{}])[0]
-            .get("message", {})
-            .get("content", "")
-            .strip()
-        )
-        if not raw_reply:
-            raise RuntimeError("AI가 빈 답변을 돌려줬어요.")
-
-        mood, reply_text = parse_emotion_and_text(raw_reply)
-        self.chat_history.append({"role": "user", "content": user_message})
-        self.chat_history.append({"role": "assistant", "content": reply_text})
-        self.chat_history = self.chat_history[-20:]
-        return mood, reply_text
-
-    def synthesize(self, cfg: dict, text: str, emotion: str = "default") -> Path:
-        host = cfg.get("host", DEFAULT_HOST)
-        port = int(cfg.get("port", DEFAULT_PORT))
-        base_url = f"http://{host}:{port}"
-
-        ref_path = cfg["ref_audio_path"]
-        prompt_text = cfg["prompt_text"]
-        if emotion != "default" and emotion in cfg.get("emotion_refs", {}):
-            er = cfg["emotion_refs"][emotion]
-            if er.get("ref_audio_path"):
-                ref_path = er["ref_audio_path"]
-                prompt_text = er.get("prompt_text") or prompt_text
-
-        payload = {
-            "text": text.strip(),
-            "text_lang": cfg.get("text_lang", "ko"),
-            "ref_audio_path": ref_path,
-            "prompt_lang": cfg.get("prompt_lang", "ko"),
-            "prompt_text": prompt_text,
-            "text_split_method": "cut5",
-            "batch_size": 1,
-            "media_type": "wav",
-            "streaming_mode": False,
-            "speed_factor": float(cfg.get("speed_factor", 1.05)),
-        }
-        status, wav_bytes = http_post_json(f"{base_url}/tts", payload, timeout=60.0)
-        if status != 200 or len(wav_bytes) < 100:
-            raise RuntimeError(f"음성 합성 응답 오류 (HTTP {status}, {len(wav_bytes)} bytes)")
-
-        out_dir = get_app_data_dir() / "outputs"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / "rotom_latest.wav"
-        out_path.write_bytes(wav_bytes)
-        return out_path
-
-    def start_hud_app(self, project_root: Path | None) -> bool:
-        hud_url = f"http://127.0.0.1:{HUD_PORT}"
-        if is_http_alive(hud_url):
-            self.log(f"ROTOM HUD 앱이 이미 켜져 있어요 ({hud_url}). 창을 열게요.")
-            open_desktop_app_window(hud_url)
-            return True
-
-        if not project_root or not (project_root / "package.json").exists():
-            self.log("[안내] 현재 폴더에 ROTOM HUD 프로젝트(package.json)가 없어 단독 데스크톱 모드로 동작해요.")
-            return False
-
-        npm_bin = shutil.which("npm.cmd" if IS_WINDOWS else "npm") or "npm"
-        creationflags = 0x08000000 if IS_WINDOWS else 0
-        if not (project_root / "node_modules").exists():
-            self.log("처음 실행이라 ROTOM HUD 패키지를 설치하고 있어요...")
-            subprocess.run([npm_bin, "install"], cwd=str(project_root), creationflags=creationflags, check=False)
-
-        self.log("ROTOM HUD 데스크톱 창을 준비하는 중...")
-        self.hud_proc = subprocess.Popen(
-            [npm_bin, "run", "dev"],
-            cwd=str(project_root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=creationflags,
-        )
-        threading.Thread(target=self._pipe_logs, args=("HUD", self.hud_proc), daemon=True).start()
-
-        for _ in range(45):
-            if is_http_alive(hud_url):
-                self.log(f"ROTOM HUD 준비 완료! 데스크톱 앱 창을 열어요 ({hud_url})")
-                open_desktop_app_window(hud_url)
-                return True
-            time.sleep(1.0)
-        self.log("[오류] ROTOM HUD 앱이 45초 안에 열리지 않았어요.")
-        return False
-
-    def stop_all(self) -> None:
-        if self.sovits_proc:
-            self.log("GPT-SoVITS 서버를 안전하게 종료하는 중...")
-            terminate_process_tree(self.sovits_proc)
-            self.sovits_proc = None
-        if self.hud_proc:
-            self.log("ROTOM HUD 앱을 종료하는 중...")
-            terminate_process_tree(self.hud_proc)
-            self.hud_proc = None
-
-
-def run_gui(auto_start_cli: bool = False) -> int:
+def run_gui() -> int:
     import tkinter as tk
-    from tkinter import filedialog, messagebox, scrolledtext, ttk
+    from tkinter import filedialog, messagebox, scrolledtext
 
-    project_root = find_project_root()
-    ref_dir = ensure_pinned_refs(project_root)
-    cfg_path = get_config_path(project_root)
-    cfg = load_or_init_config(project_root, ref_dir)
+    from rotom_canvas import RotomFaceCanvas
+
+    project_root = core.find_project_root()
+    ref_dir = core.ensure_pinned_refs(project_root)
+    cfg_path = core.get_config_path(project_root)
+    cfg = core.load_or_init_config(project_root, ref_dir)
+
+    font_kr = "Malgun Gothic" if core.IS_WINDOWS else "Sans"
+    font_mono = "Consolas" if core.IS_WINDOWS else "Monospace"
 
     root = tk.Tk()
-    root.title(APP_NAME)
-    root.geometry("880x760")
-    root.minsize(780, 660)
-    root.configure(bg="#06101d")
+    root.title(APP_TITLE)
+    root.configure(bg="#060d19")
 
-    font_family = "Malgun Gothic" if IS_WINDOWS else "Sans"
+    cancel_event = threading.Event()
+    log_buffer: list[str] = []
+    log_listener: list[Callable[[str], None]] = []
 
-    style = ttk.Style()
-    try:
-        style.theme_use("clam")
-    except Exception:
-        pass
-    style.configure("TNotebook", background="#06101d", borderwidth=0)
-    style.configure(
-        "TNotebook.Tab",
-        background="#0d1d33",
-        foreground="#94a3b8",
-        padding=(14, 7),
-        font=(font_family, 9, "bold"),
-    )
-    style.map(
-        "TNotebook.Tab",
-        background=[("selected", "#133252")],
-        foreground=[("selected", "#67e8f9")],
-    )
-
-    # Top Header Bar
-    header = tk.Frame(root, bg="#0a182b", highlightthickness=1, highlightbackground="#1d4d6b")
-    header.pack(fill="x", padx=14, pady=(12, 6))
-
-    tk.Label(
-        header,
-        text="⚡ ROTOM SYSTEM · AI 음성 비서 & GPT-SoVITS 자동 실행기",
-        bg="#0a182b",
-        fg="#67e8f9",
-        font=(font_family, 12, "bold"),
-    ).pack(side="left", padx=12, pady=9)
-
-    status_var = tk.StringVar(value="대기 중")
-    status_lbl = tk.Label(
-        header,
-        textvariable=status_var,
-        bg="#112740",
-        fg="#fde68a",
-        font=(font_family, 9, "bold"),
-        padx=10,
-        pady=4,
-    )
-    status_lbl.pack(side="right", padx=12, pady=7)
-
-    # Pinned Voice Banner + Quick Start Controls
-    top_strip = tk.Frame(root, bg="#22140b", highlightthickness=1, highlightbackground="#c2571a")
-    top_strip.pack(fill="x", padx=14, pady=(0, 8))
-
-    tk.Label(
-        top_strip,
-        text="🔒 고정 한국어 로토무 목소리 탑재됨 (기본 + 감정 4종)",
-        bg="#22140b",
-        fg="#fed7aa",
-        font=(font_family, 9, "bold"),
-    ).pack(side="left", padx=10, pady=6)
-
-    # Shared state variables for settings
-    dir_var = tk.StringVar(value=cfg.get("gpt_sovits_dir", ""))
-    py_var = tk.StringVar(value=cfg.get("python_bin", ""))
-    port_var = tk.StringVar(value=str(cfg.get("port", DEFAULT_PORT)))
-    gpt_w_var = tk.StringVar(value=cfg.get("gpt_weights", ""))
-    sovits_w_var = tk.StringVar(value=cfg.get("sovits_weights", ""))
-    auto_open_var = tk.BooleanVar(value=bool(cfg.get("auto_start_on_open", True)))
-    launch_hud_var = tk.BooleanVar(value=bool(cfg.get("launch_hud_app", False)))
-    startup_bat = get_startup_bat_path()
-    win_startup_var = tk.BooleanVar(value=bool(startup_bat and startup_bat.exists()))
-
-    persona_var = tk.StringVar(value=cfg.get("persona_style", "classic"))
-    ai_url_var = tk.StringVar(value=cfg.get("ai_base_url", AI_PRESETS["ollama"]["base_url"]))
-    ai_key_var = tk.StringVar(value=cfg.get("ai_api_key", ""))
-    ai_model_var = tk.StringVar(value=cfg.get("ai_model", AI_PRESETS["ollama"]["model"]))
-    stt_mode_var = tk.StringVar(value=cfg.get("stt_mode", "api"))
-    stt_url_var = tk.StringVar(value=cfg.get("stt_base_url", ""))
-    stt_model_var = tk.StringVar(value=cfg.get("stt_model", "whisper-1"))
-    auto_speak_var = tk.BooleanVar(value=bool(cfg.get("auto_speak_replies", True)))
-
-    def collect_cfg() -> dict:
-        cfg["gpt_sovits_dir"] = dir_var.get().strip()
-        cfg["python_bin"] = py_var.get().strip() or detect_sovits_python(cfg["gpt_sovits_dir"])
-        try:
-            cfg["port"] = int(port_var.get().strip())
-        except ValueError:
-            cfg["port"] = DEFAULT_PORT
-        cfg["gpt_weights"] = gpt_w_var.get().strip()
-        cfg["sovits_weights"] = sovits_w_var.get().strip()
-        cfg["auto_start_on_open"] = bool(auto_open_var.get())
-        cfg["launch_hud_app"] = bool(launch_hud_var.get())
-        cfg["persona_style"] = persona_var.get()
-        cfg["ai_base_url"] = ai_url_var.get().strip()
-        cfg["ai_api_key"] = ai_key_var.get().strip()
-        cfg["ai_model"] = ai_model_var.get().strip()
-        cfg["stt_mode"] = stt_mode_var.get()
-        cfg["stt_base_url"] = stt_url_var.get().strip()
-        cfg["stt_model"] = stt_model_var.get().strip() or "whisper-1"
-        cfg["auto_speak_replies"] = bool(auto_speak_var.get())
-        save_config(cfg_path, cfg)
-        return cfg
-
-    # Tabs container
-    notebook = ttk.Notebook(root)
-    notebook.pack(fill="both", expand=True, padx=14, pady=(0, 8))
-
-    tab_chat = tk.Frame(notebook, bg="#071324")
-    tab_tts = tk.Frame(notebook, bg="#071324")
-    tab_cfg = tk.Frame(notebook, bg="#071324")
-    notebook.add(tab_chat, text=" 💬 로토무 AI 대화 (음성/채팅) ")
-    notebook.add(tab_tts, text=" 🔊 문장 그대로 읽기 ")
-    notebook.add(tab_cfg, text=" ⚙ GPT-SoVITS · AI 설정 ")
-
-    # Bottom collapsible/compact system log
-    log_frame = tk.LabelFrame(
-        root,
-        text=" 실행 로그 ",
-        bg="#0a182b",
-        fg="#7dd3fc",
-        font=(font_family, 8, "bold"),
-        bd=1,
-        relief="groove",
-        padx=8,
-        pady=4,
-    )
-    log_frame.pack(fill="x", padx=14, pady=(0, 10))
-
-    log_box = scrolledtext.ScrolledText(
-        log_frame,
-        height=6,
-        bg="#040a14",
-        fg="#a5f3fc",
-        relief="flat",
-        font=("Consolas" if IS_WINDOWS else "Monospace", 8),
-        state="disabled",
-    )
-    log_box.pack(fill="x")
-
-    def append_log(msg: str) -> None:
-        stamp = time.strftime("%H:%M:%S")
-
-        def _do() -> None:
-            log_box.configure(state="normal")
-            log_box.insert("end", f"[{stamp}] {msg}\n")
-            log_box.see("end")
-            log_box.configure(state="disabled")
-
-        root.after(0, _do)
-
-    def set_status(text: str, fg: str = "#fde68a") -> None:
-        root.after(0, lambda: (status_var.set(text), status_lbl.configure(fg=fg)))
-
-    controller = RotomServiceController(append_log)
-    recorder = WindowsMicRecorder()
-
-    def start_sequence() -> None:
-        current = collect_cfg()
-        set_status("GPT-SoVITS 기동 중...", "#38bdf8")
-
-        def _worker() -> None:
-            ok = controller.start_sovits(current)
-            if ok:
-                set_status(f"GPT-SoVITS 실행 중 · :{current['port']}", "#4ade80")
-                if current.get("launch_hud_app"):
-                    controller.start_hud_app(project_root)
-            else:
-                set_status("GPT-SoVITS 폴더 확인 필요", "#fb7185")
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def stop_sequence() -> None:
-        controller.stop_all()
-        set_status("중지됨", "#cbd5e1")
-
-    def preview_pinned_ref() -> None:
-        p = Path(cfg["ref_audio_path"])
-        if p.exists():
-            play_wav_file(p)
-            append_log(f"고정 로토무 원본 목소리 재생: {p.name}")
-        else:
-            messagebox.showwarning("파일 없음", f"참조 음성 파일을 찾지 못했어요:\n{p}")
-
-    # Top strip action buttons
-    tk.Button(
-        top_strip,
-        text="■ 중지",
-        command=stop_sequence,
-        bg="#1e293b",
-        fg="#f8fafc",
-        relief="flat",
-        font=(font_family, 9),
-        padx=9,
-        pady=3,
-        cursor="hand2",
-    ).pack(side="right", padx=(4, 8), pady=4)
-
-    tk.Button(
-        top_strip,
-        text="⚡ GPT-SoVITS 켜기",
-        command=start_sequence,
-        bg="#ea580c",
-        fg="#ffffff",
-        activebackground="#f97316",
-        relief="flat",
-        font=(font_family, 9, "bold"),
-        padx=10,
-        pady=3,
-        cursor="hand2",
-    ).pack(side="right", padx=4, pady=4)
-
-    tk.Button(
-        top_strip,
-        text="▶ 원본 듣기",
-        command=preview_pinned_ref,
-        bg="#7c2d12",
-        fg="#ffedd5",
-        relief="flat",
-        font=(font_family, 9),
-        padx=9,
-        pady=3,
-        cursor="hand2",
-    ).pack(side="right", padx=4, pady=4)
-
-    # =========================================================================
-    # TAB 1: ROTOM AI CHAT (Voice + Text -> AI -> Emotion-Matched Rotom TTS)
-    # =========================================================================
-    chat_top = tk.Frame(tab_chat, bg="#071324")
-    chat_top.pack(fill="x", padx=12, pady=(10, 6))
-
-    tk.Label(
-        chat_top,
-        text="말투:",
-        bg="#071324",
-        fg="#94a3b8",
-        font=(font_family, 9),
-    ).pack(side="left", padx=(0, 6))
-
-    for pid, (ptitle, _) in PERSONA_GUIDANCE.items():
-        tk.Radiobutton(
-            chat_top,
-            text=ptitle,
-            value=pid,
-            variable=persona_var,
-            bg="#071324",
-            fg="#e0f2fe",
-            selectcolor="#040b16",
-            activebackground="#071324",
-            activeforeground="#67e8f9",
-            font=(font_family, 9),
-        ).pack(side="left", padx=(0, 10))
-
-    tk.Checkbutton(
-        chat_top,
-        text="답변 자동 음성 재생",
-        variable=auto_speak_var,
-        bg="#071324",
-        fg="#fed7aa",
-        selectcolor="#040b16",
-        activebackground="#071324",
-        activeforeground="#fed7aa",
-        font=(font_family, 9),
-    ).pack(side="right")
-
-    chat_box = scrolledtext.ScrolledText(
-        tab_chat,
-        bg="#040b16",
-        fg="#e2f3ff",
-        relief="flat",
-        highlightthickness=1,
-        highlightbackground="#1e3a5f",
-        font=(font_family, 10),
-        wrap="word",
-        state="disabled",
-        padx=10,
-        pady=8,
-    )
-    chat_box.pack(fill="both", expand=True, padx=12, pady=(0, 8))
-    chat_box.tag_configure("user", foreground="#7dd3fc", font=(font_family, 10, "bold"))
-    chat_box.tag_configure("rotom", foreground="#fdba74", font=(font_family, 10, "bold"))
-    chat_box.tag_configure("body", foreground="#e6f4fa", font=(font_family, 10))
-    chat_box.tag_configure("sys", foreground="#94a3b8", font=(font_family, 9))
-
-    def append_chat(role: str, text: str, mood: str = "") -> None:
-        def _do() -> None:
-            chat_box.configure(state="normal")
-            if role == "user":
-                chat_box.insert("end", "나  ", "user")
-                chat_box.insert("end", f"{text}\n\n", "body")
-            elif role == "rotom":
-                mood_lbl = PINNED_EMOTIONS.get(mood, PINNED_EMOTIONS["default"])["label"]
-                chat_box.insert("end", f"⚡ 로토무 [{mood_lbl}]  ", "rotom")
-                chat_box.insert("end", f"{text}\n\n", "body")
-            else:
-                chat_box.insert("end", f"• {text}\n\n", "sys")
-            chat_box.see("end")
-            chat_box.configure(state="disabled")
-
-        root.after(0, _do)
-
-    append_chat(
-        "rotom",
-        "안녕하다로토! 아래 입력창에 말을 걸거나 [🎤 말해서 질문]을 누르면 바로 대답해 줄게로토! (처음이라면 ⚙ 설정 탭에서 Ollama 또는 AI 키를 한 번만 확인해 달라로토!)",
-        "happy",
-    )
-
-    chat_input_row = tk.Frame(tab_chat, bg="#071324")
-    chat_input_row.pack(fill="x", padx=12, pady=(0, 10))
-
-    chat_input_var = tk.StringVar()
-    chat_entry = tk.Entry(
-        chat_input_row,
-        textvariable=chat_input_var,
-        bg="#050d18",
-        fg="#ffffff",
-        insertbackground="#67e8f9",
-        relief="flat",
-        highlightthickness=1,
-        highlightbackground="#1e3a5f",
-        font=(font_family, 10),
-    )
-    chat_entry.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 6))
-
-    busy_flag = {"busy": False}
-
-    def set_chat_busy(is_busy: bool, hint: str = "") -> None:
-        busy_flag["busy"] = is_busy
-
-        def _do() -> None:
-            state = "disabled" if is_busy else "normal"
-            send_btn.configure(state=state, text=hint or ("생각 중..." if is_busy else "전송"))
-
-        root.after(0, _do)
-
-    def send_chat_message(text_override: str | None = None) -> None:
-        if busy_flag["busy"]:
-            return
-        msg = (text_override if text_override is not None else chat_input_var.get()).strip()
-        if not msg:
-            return
-        if text_override is None:
-            chat_input_var.set("")
-        current = collect_cfg()
-        append_chat("user", msg)
-        set_chat_busy(True, "로토무 생각 중...")
-
-        def _worker() -> None:
+    def emit_log(msg: str) -> None:
+        line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+        log_buffer.append(line)
+        if len(log_buffer) > 200:
+            del log_buffer[:-200]
+        if log_listener:
             try:
-                append_log(f"로토무 AI 요청 ({current['ai_model']}): {msg}")
-                mood, reply = controller.ask_rotom_ai(current, msg)
-                append_chat("rotom", reply, mood)
-                append_log(f"로토무 응답 완료 (감정: {mood})")
-                if current.get("auto_speak_replies", True):
-                    set_chat_busy(True, "목소리 합성 중...")
-                    try:
-                        wav_path = controller.synthesize(current, reply, mood)
-                        append_log(f"로토무 음성 재생 ({mood}, {wav_path.stat().st_size / 1024:.1f} KB)")
-                        play_wav_file(wav_path)
-                    except Exception as tts_err:
-                        append_log(f"[안내] GPT-SoVITS 음성 합성 건너뜀 (서버가 꺼져 있을 수 있어요): {tts_err}")
-            except Exception as exc:
-                append_chat("sys", f"오류: {exc}")
-                append_log(f"[오류] {exc}")
-            finally:
-                set_chat_busy(False)
+                log_listener[0](line)
+            except Exception:
+                pass
 
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def on_mic_click() -> None:
-        if busy_flag["busy"] and not recorder.recording:
-            return
-        current = collect_cfg()
-
-        # Windows Speech Recognition direct mode
-        if current.get("stt_mode") == "windows":
-            set_chat_busy(True, "음성 듣는 중...")
-            mic_btn.configure(text="🎙 듣는 중...", bg="#dc2626")
-
-            def _win_stt() -> None:
-                try:
-                    append_log("Windows 내장 음성 인식으로 질문을 듣고 있어요...")
-                    spoken = windows_speech_recognize_once(12)
-                    append_log(f"인식된 질문: {spoken}")
-                    root.after(0, lambda: mic_btn.configure(text="🎤 말해서 질문", bg="#0f766e"))
-                    set_chat_busy(False)
-                    send_chat_message(spoken)
-                except Exception as exc:
-                    append_chat("sys", str(exc))
-                    append_log(f"[오류] {exc}")
-                    root.after(0, lambda: mic_btn.configure(text="🎤 말해서 질문", bg="#0f766e"))
-                    set_chat_busy(False)
-
-            threading.Thread(target=_win_stt, daemon=True).start()
-            return
-
-        # API Whisper mode: toggle record start / stop
-        if not recorder.recording:
-            try:
-                recorder.start()
-                mic_btn.configure(text="⏹ 녹음 완료·전송", bg="#dc2626")
-                append_log("마이크 녹음 시작! 말을 마친 뒤 [⏹ 녹음 완료·전송]을 눌러 주세요.")
-            except Exception as exc:
-                append_chat("sys", f"마이크 시작 오류: {exc}")
-                append_log(f"[오류] {exc}")
-        else:
-            mic_btn.configure(text="🎤 변환 중...", bg="#b45309")
-
-            def _finish_rec() -> None:
-                try:
-                    rec_wav = get_app_data_dir() / "outputs" / "mic_question.wav"
-                    recorder.stop_and_save(rec_wav)
-                    append_log(f"녹음 완료 ({rec_wav.stat().st_size / 1024:.1f} KB) → 텍스트 변환 중...")
-                    spoken = controller.transcribe_audio(current, rec_wav)
-                    append_log(f"인식된 질문: {spoken}")
-                    root.after(0, lambda: mic_btn.configure(text="🎤 말해서 질문", bg="#0f766e"))
-                    send_chat_message(spoken)
-                except Exception as exc:
-                    append_chat("sys", f"음성 인식 오류: {exc}")
-                    append_log(f"[오류] {exc}")
-                    root.after(0, lambda: mic_btn.configure(text="🎤 말해서 질문", bg="#0f766e"))
-
-            threading.Thread(target=_finish_rec, daemon=True).start()
-
-    mic_btn = tk.Button(
-        chat_input_row,
-        text="🎤 말해서 질문",
-        command=on_mic_click,
-        bg="#0f766e",
-        fg="#ffffff",
-        activebackground="#14b8a6",
-        relief="flat",
-        font=(font_family, 9, "bold"),
-        padx=12,
-        pady=6,
-        cursor="hand2",
-    )
-    mic_btn.pack(side="left", padx=(0, 6))
-
-    send_btn = tk.Button(
-        chat_input_row,
-        text="전송",
-        command=send_chat_message,
-        bg="#ea580c",
-        fg="#ffffff",
-        activebackground="#f97316",
-        relief="flat",
-        font=(font_family, 9, "bold"),
-        padx=14,
-        pady=6,
-        cursor="hand2",
-    )
-    send_btn.pack(side="left", padx=(0, 6))
-
-    def clear_chat() -> None:
-        controller.chat_history.clear()
-        chat_box.configure(state="normal")
-        chat_box.delete("1.0", "end")
-        chat_box.configure(state="disabled")
-        append_chat("rotom", "대화 기록을 깔끔하게 비웠다로토! 새로 물어보라로토!", "happy")
-
-    tk.Button(
-        chat_input_row,
-        text="비우기",
-        command=clear_chat,
-        bg="#1e293b",
-        fg="#cbd5e1",
-        relief="flat",
-        font=(font_family, 9),
-        padx=10,
-        pady=6,
-        cursor="hand2",
-    ).pack(side="left")
-
-    chat_entry.bind("<Return>", lambda _e: send_chat_message())
+    controller = core.RotomServiceController(emit_log)
+    recorder = core.WindowsMicRecorder()
 
     # =========================================================================
-    # TAB 2: DIRECT ROTOM TTS (Speak any Korean text in chosen emotion)
+    # STAGE 1: MANDATORY GPT-SoVITS DOWNLOAD / INSTALL / BOOT GATE
     # =========================================================================
-    tts_panel = tk.Frame(tab_tts, bg="#071324", padx=14, pady=14)
-    tts_panel.pack(fill="both", expand=True)
+    def show_boot_gate() -> None:
+        root.geometry("680x580")
+        root.minsize(640, 540)
+        root.resizable(False, False)
 
-    tk.Label(
-        tts_panel,
-        text="원하는 한국어 문장을 입력하면 고정된 로토무 목소리로 바로 읽어 줘요.",
-        bg="#071324",
-        fg="#bae6fd",
-        font=(font_family, 10),
-    ).pack(anchor="w", pady=(0, 10))
+        gate = tk.Frame(root, bg="#060d19")
+        gate.pack(fill="both", expand=True)
 
-    emo_row = tk.Frame(tts_panel, bg="#071324")
-    emo_row.pack(fill="x", pady=(0, 10))
-    tk.Label(emo_row, text="감정 톤:", bg="#071324", fg="#94a3b8", font=(font_family, 9)).pack(side="left", padx=(0, 8))
+        tk.Label(
+            gate,
+            text="R O T O M   S Y S T E M",
+            bg="#060d19",
+            fg="#e0fcff",
+            font=(font_kr, 18, "bold"),
+        ).pack(pady=(22, 2))
 
-    emotion_var = tk.StringVar(value="default")
-    for key, meta in PINNED_EMOTIONS.items():
-        tk.Radiobutton(
-            emo_row,
-            text=meta["label"],
-            value=key,
-            variable=emotion_var,
-            bg="#071324",
-            fg="#e0f2fe",
-            selectcolor="#040b16",
-            activebackground="#071324",
-            activeforeground="#67e8f9",
-            font=(font_family, 9),
-        ).pack(side="left", padx=(0, 12))
+        tk.Label(
+            gate,
+            text="GPT-SoVITS 음성 엔진 준비가 완료되면 로토무가 깨어난다로토!",
+            bg="#060d19",
+            fg="#67e8f9",
+            font=(font_kr, 10),
+        ).pack(pady=(0, 8))
 
-    tts_text_box = tk.Text(
-        tts_panel,
-        height=6,
-        bg="#050d18",
-        fg="#ffffff",
-        insertbackground="#67e8f9",
-        relief="flat",
-        highlightthickness=1,
-        highlightbackground="#1e3a5f",
-        font=(font_family, 11),
-        padx=10,
-        pady=8,
-    )
-    tts_text_box.insert("1.0", "안녕하다로토! 컴퓨터에서 GPT-SoVITS가 자동으로 켜졌다로토!")
-    tts_text_box.pack(fill="x", pady=(0, 12))
+        boot_face = RotomFaceCanvas(gate, width=250, height=230, compact=True)
+        boot_face.set_state("booting")
+        boot_face.set_mood("curious")
+        boot_face.pack(pady=(2, 8))
 
-    tts_btn_row = tk.Frame(tts_panel, bg="#071324")
-    tts_btn_row.pack(fill="x")
+        step_var = tk.StringVar(value="GPT-SoVITS 설치 상태를 확인하는 중...")
+        detail_var = tk.StringVar(value="로토무 고정 한국어 목소리 5종 준비 완료")
+        pct_var = tk.StringVar(value="0%")
 
-    speak_btn = tk.Button(
-        tts_btn_row,
-        text="🔊 로토무 목소리로 말하기",
-        bg="#0284c7",
-        fg="#ffffff",
-        activebackground="#0ea5e9",
-        relief="flat",
-        font=(font_family, 10, "bold"),
-        padx=18,
-        pady=8,
-        cursor="hand2",
-    )
-    speak_btn.pack(side="left")
+        tk.Label(
+            gate,
+            textvariable=step_var,
+            bg="#060d19",
+            fg="#fed7aa",
+            font=(font_kr, 11, "bold"),
+        ).pack(pady=(4, 2))
 
-    def on_speak_direct() -> None:
-        text = tts_text_box.get("1.0", "end").strip()
-        if not text:
-            return
-        current = collect_cfg()
-        emo = emotion_var.get()
-        speak_btn.configure(state="disabled", text="합성 중...")
+        tk.Label(
+            gate,
+            textvariable=detail_var,
+            bg="#060d19",
+            fg="#94a3b8",
+            font=(font_kr, 9),
+        ).pack(pady=(0, 12))
 
-        def _worker() -> None:
-            try:
-                append_log(f"직접 음성 합성 ({emo}): {text}")
-                wav_path = controller.synthesize(current, text, emo)
-                append_log(f"합성 완료 ({wav_path.stat().st_size / 1024:.1f} KB) → 재생 중")
-                play_wav_file(wav_path)
-            except Exception as exc:
-                append_log(f"[오류] 음성 합성 실패: {exc}")
-            finally:
-                root.after(0, lambda: speak_btn.configure(state="normal", text="🔊 로토무 목소리로 말하기"))
+        # Custom Cyber Progress Bar
+        bar_wrap = tk.Frame(gate, bg="#060d19")
+        bar_wrap.pack(fill="x", padx=52)
 
-        threading.Thread(target=_worker, daemon=True).start()
-
-    speak_btn.configure(command=on_speak_direct)
-
-    # =========================================================================
-    # TAB 3: SETTINGS (GPT-SoVITS Auto-Start + AI & STT Connection)
-    # =========================================================================
-    cfg_scroll = tk.Frame(tab_cfg, bg="#071324", padx=12, pady=10)
-    cfg_scroll.pack(fill="both", expand=True)
-
-    def make_entry_row(
-        parent: tk.Widget,
-        r: int,
-        label: str,
-        var: tk.StringVar,
-        browse_cmd: Callable[[], None] | None = None,
-        show: str = "",
-    ) -> None:
-        tk.Label(parent, text=label, bg="#0a182b", fg="#cbd5e1", font=(font_family, 9), width=18, anchor="w").grid(
-            row=r, column=0, sticky="w", pady=3
-        )
-        tk.Entry(
-            parent,
-            textvariable=var,
-            show=show,
-            bg="#050d18",
-            fg="#e2f3ff",
-            insertbackground="#67e8f9",
-            relief="flat",
+        bar_w, bar_h = 576, 26
+        bar_canvas = tk.Canvas(
+            bar_wrap,
+            width=bar_w,
+            height=bar_h,
+            bg="#091526",
             highlightthickness=1,
-            highlightbackground="#1e3a5f",
-            font=(font_family, 9),
-        ).grid(row=r, column=1, sticky="ew", padx=(4, 6), pady=3)
-        if browse_cmd:
-            tk.Button(
-                parent,
-                text="찾기",
-                command=browse_cmd,
-                bg="#16324f",
-                fg="#e0f2fe",
-                relief="flat",
-                font=(font_family, 9),
-                padx=10,
-                cursor="hand2",
-            ).grid(row=r, column=2, pady=3)
+            highlightbackground="#1e5675",
+            bd=0,
+        )
+        bar_canvas.pack()
+        bar_fill = bar_canvas.create_rectangle(2, 2, 2, bar_h - 2, fill="#22d3ee", outline="")
+        bar_glow = bar_canvas.create_rectangle(2, 2, 2, 7, fill="#a5f3fc", outline="")
+        bar_text = bar_canvas.create_text(
+            bar_w / 2,
+            bar_h / 2,
+            text="0.0%",
+            fill="#ffffff",
+            font=(font_mono, 10, "bold"),
+        )
 
-    # Section A: GPT-SoVITS
-    sec_sovits = tk.LabelFrame(
-        cfg_scroll,
-        text=" GPT-SoVITS 자동 실행 설정 ",
-        bg="#0a182b",
-        fg="#7dd3fc",
-        font=(font_family, 9, "bold"),
-        padx=10,
-        pady=8,
-    )
-    sec_sovits.pack(fill="x", pady=(0, 8))
-    sec_sovits.columnconfigure(1, weight=1)
+        def update_progress(pct: float, step: str | None = None, detail: str | None = None) -> None:
+            clamped = max(0.0, min(100.0, pct))
 
-    def browse_sovits_dir() -> None:
-        chosen = filedialog.askdirectory(title="GPT-SoVITS 폴더 선택 (api_v2.py가 있는 폴더)")
-        if not chosen:
-            return
-        dir_var.set(chosen)
-        py_var.set(detect_sovits_python(chosen))
-        gw, sw = detect_rotom_weights(chosen)
-        if gw:
-            gpt_w_var.set(gw)
-        if sw:
-            sovits_w_var.set(sw)
-        append_log(f"GPT-SoVITS 폴더 지정됨: {chosen}")
+            def _do() -> None:
+                if not gate.winfo_exists():
+                    return
+                fill_x = 2 + (bar_w - 4) * (clamped / 100.0)
+                col = "#ff6a1a" if clamped < 75 else "#22d3ee" if clamped < 100 else "#34d399"
+                glow = "#fdba74" if clamped < 75 else "#a5f3fc" if clamped < 100 else "#a7f3d0"
+                bar_canvas.coords(bar_fill, 2, 2, fill_x, bar_h - 2)
+                bar_canvas.coords(bar_glow, 2, 2, fill_x, 7)
+                bar_canvas.itemconfig(bar_fill, fill=col)
+                bar_canvas.itemconfig(bar_glow, fill=glow)
+                bar_canvas.itemconfig(bar_text, text=f"{clamped:.1f}%")
+                pct_var.set(f"{clamped:.1f}%")
+                boot_face.set_boot_progress(clamped)
+                if step is not None:
+                    step_var.set(step)
+                if detail is not None:
+                    detail_var.set(detail)
 
-    def browse_python() -> None:
-        chosen = filedialog.askopenfilename(title="Python 실행 파일 선택 (runtime/python.exe)")
-        if chosen:
-            py_var.set(chosen)
+            root.after(0, _do)
 
-    make_entry_row(sec_sovits, 0, "GPT-SoVITS 폴더", dir_var, browse_sovits_dir)
-    make_entry_row(sec_sovits, 1, "Python 실행 파일", py_var, browse_python)
-    make_entry_row(sec_sovits, 2, "GPT 가중치 (선택)", gpt_w_var)
-    make_entry_row(sec_sovits, 3, "SoVITS 가중치 (선택)", sovits_w_var)
+        # Gate Controls (only for locating existing install or retrying on error — never skip!)
+        btn_row = tk.Frame(gate, bg="#060d19")
+        btn_row.pack(pady=(16, 8))
 
-    opt_row = tk.Frame(sec_sovits, bg="#0a182b")
-    opt_row.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(6, 0))
-
-    tk.Label(opt_row, text="포트:", bg="#0a182b", fg="#cbd5e1", font=(font_family, 9)).pack(side="left")
-    tk.Entry(
-        opt_row,
-        textvariable=port_var,
-        width=7,
-        bg="#050d18",
-        fg="#e2f3ff",
-        relief="flat",
-        highlightthickness=1,
-        highlightbackground="#1e3a5f",
-        font=(font_family, 9),
-    ).pack(side="left", padx=(4, 12))
-
-    tk.Checkbutton(
-        opt_row,
-        text="실행 시 GPT-SoVITS 자동 켜기",
-        variable=auto_open_var,
-        bg="#0a182b",
-        fg="#e0f2fe",
-        selectcolor="#050d18",
-        font=(font_family, 9),
-    ).pack(side="left", padx=(0, 10))
-
-    tk.Checkbutton(
-        opt_row,
-        text="ROTOM HUD 창도 함께 열기",
-        variable=launch_hud_var,
-        bg="#0a182b",
-        fg="#e0f2fe",
-        selectcolor="#050d18",
-        font=(font_family, 9),
-    ).pack(side="left", padx=(0, 10))
-
-    def on_toggle_startup() -> None:
-        ok, msg = toggle_windows_startup(win_startup_var.get())
-        append_log(msg)
-        if not ok:
-            win_startup_var.set(False)
-
-    tk.Checkbutton(
-        opt_row,
-        text="Windows 부팅 시 자동 실행",
-        variable=win_startup_var,
-        command=on_toggle_startup,
-        bg="#0a182b",
-        fg="#fde68a",
-        selectcolor="#050d18",
-        font=(font_family, 9),
-    ).pack(side="left")
-
-    # Section B: AI Chat & Mic STT
-    sec_ai = tk.LabelFrame(
-        cfg_scroll,
-        text=" 로토무 AI 대화 & 음성 질문(STT) 설정 ",
-        bg="#0a182b",
-        fg="#7dd3fc",
-        font=(font_family, 9, "bold"),
-        padx=10,
-        pady=8,
-    )
-    sec_ai.pack(fill="x", pady=(0, 8))
-    sec_ai.columnconfigure(1, weight=1)
-
-    preset_row = tk.Frame(sec_ai, bg="#0a182b")
-    preset_row.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 6))
-    tk.Label(preset_row, text="빠른 프리셋:", bg="#0a182b", fg="#94a3b8", font=(font_family, 9)).pack(side="left", padx=(0, 6))
-
-    def apply_preset(key: str) -> None:
-        p = AI_PRESETS[key]
-        ai_url_var.set(p["base_url"])
-        ai_model_var.set(p["model"])
-        stt_url_var.set(p["stt_url"])
-        stt_model_var.set(p["stt_model"])
-        if key == "ollama":
-            stt_mode_var.set("windows")
-        else:
-            stt_mode_var.set("api")
-        append_log(f"AI 프리셋 적용됨: {p['label']}")
-
-    for pkey, pmeta in AI_PRESETS.items():
-        tk.Button(
-            preset_row,
-            text=pmeta["label"],
-            command=lambda k=pkey: apply_preset(k),
-            bg="#12304d",
-            fg="#bae6fd",
+        retry_btn = tk.Button(
+            btn_row,
+            text="↻ 이어서 다시 받기",
+            bg="#ea580c",
+            fg="#ffffff",
+            activebackground="#f97316",
             relief="flat",
-            font=(font_family, 8),
+            font=(font_kr, 9, "bold"),
+            padx=14,
+            pady=6,
+            cursor="hand2",
+        )
+
+        def pick_existing_folder() -> None:
+            chosen = filedialog.askdirectory(title="이미 설치된 GPT-SoVITS 폴더 선택 (api_v2.py 포함)")
+            if not chosen:
+                return
+            hit = core.find_api_v2_inside(Path(chosen))
+            if not hit:
+                messagebox.showwarning(
+                    "폴더 확인",
+                    "선택한 폴더 안에서 api_v2.py를 찾지 못했어요.\nGPT-SoVITS 압축을 푼 폴더를 선택해 주세요.",
+                )
+                return
+            cancel_event.set()
+            cfg["gpt_sovits_dir"] = str(hit)
+            cfg["python_bin"] = core.detect_sovits_python(str(hit))
+            gw, sw = core.detect_rotom_weights(str(hit))
+            cfg["gpt_weights"] = gw
+            cfg["sovits_weights"] = sw
+            core.save_config(cfg_path, cfg)
+            root.after(250, start_boot_worker)
+
+        tk.Button(
+            btn_row,
+            text="📁 이미 설치된 GPT-SoVITS 폴더 선택",
+            command=pick_existing_folder,
+            bg="#112740",
+            fg="#bae6fd",
+            activebackground="#1a3b5e",
+            relief="flat",
+            font=(font_kr, 9),
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        ).pack(side="left", padx=6)
+
+        tk.Label(
+            gate,
+            text="※ GPT-SoVITS(약 6.3GB)가 모두 다운로드·설치되고 엔진이 켜져야 ROTOM SYSTEM이 실행돼요.\n중간에 꺼져도 다음 실행 때 이어서 내려받아요.",
+            bg="#060d19",
+            fg="#64748b",
+            font=(font_kr, 8),
+            justify="center",
+        ).pack(side="bottom", pady=(0, 16))
+
+        def start_boot_worker() -> None:
+            cancel_event.clear()
+            try:
+                retry_btn.pack_forget()
+            except Exception:
+                pass
+            boot_face.set_mood("curious")
+
+            def _worker() -> None:
+                try:
+                    # 1. Check existing GPT-SoVITS installation
+                    sovits_dir = cfg.get("gpt_sovits_dir", "")
+                    if not sovits_dir or not (Path(sovits_dir) / "api_v2.py").exists():
+                        sovits_dir = core.detect_gpt_sovits_dir(project_root)
+
+                    if not sovits_dir:
+                        dl_dir = core.get_app_data_dir() / "downloads"
+                        tools_dir = core.get_app_data_dir() / "tools"
+                        install_root = core.get_app_data_dir() / "GPT-SoVITS"
+                        archive_path = dl_dir / "GPT-SoVITS-windows-package.7z"
+
+                        if not archive_path.exists():
+                            update_progress(
+                                2.0,
+                                "1/3 · GPT-SoVITS 공식 패키지 자동 다운로드 중...",
+                                "HuggingFace 공식 서버에 연결하는 중...",
+                            )
+
+                            def on_dl(done: int, total: int, speed: float) -> None:
+                                dl_pct = (done / total * 100.0) if total else 0.0
+                                overall = 2.0 + (dl_pct * 0.73)  # 2% -> 75%
+                                spd_mb = speed / (1024 * 1024)
+                                tot_txt = format_bytes(total) if total else "약 6.29 GB"
+                                update_progress(
+                                    overall,
+                                    f"1/3 · GPT-SoVITS 다운로드 중... ({dl_pct:.1f}%)",
+                                    f"{format_bytes(done)} / {tot_txt}  ·  {spd_mb:.1f} MB/s",
+                                )
+
+                            core.download_file_with_resume(
+                                cfg["download_url"],
+                                archive_path,
+                                progress_cb=on_dl,
+                                cancel_event=cancel_event,
+                            )
+
+                        update_progress(76.0, "2/3 · 압축 해제 도구 준비 중...", "7zr.exe 확인 중...")
+                        seven_z = core.find_or_download_7z(tools_dir, cancel_event=cancel_event)
+
+                        def on_extract(epct: float, msg: str) -> None:
+                            overall = 76.0 + (epct * 0.14)  # 76% -> 90%
+                            update_progress(overall, f"2/3 · {msg}", f"설치 위치: {install_root}")
+
+                        core.extract_7z_with_progress(
+                            seven_z,
+                            archive_path,
+                            install_root,
+                            progress_cb=on_extract,
+                            cancel_event=cancel_event,
+                        )
+
+                        found = core.find_api_v2_inside(install_root)
+                        if not found:
+                            raise RuntimeError("압축 해제 후 GPT-SoVITS(api_v2.py)를 찾지 못했어요.")
+
+                        # Clean up 6.3GB archive after verified install
+                        try:
+                            archive_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
+                        sovits_dir = str(found)
+                        cfg["gpt_sovits_dir"] = sovits_dir
+                        cfg["python_bin"] = core.detect_sovits_python(sovits_dir)
+                        gw, sw = core.detect_rotom_weights(sovits_dir)
+                        cfg["gpt_weights"] = gw
+                        cfg["sovits_weights"] = sw
+                        core.save_config(cfg_path, cfg)
+                    else:
+                        cfg["gpt_sovits_dir"] = sovits_dir
+                        cfg["python_bin"] = core.detect_sovits_python(sovits_dir)
+                        core.save_config(cfg_path, cfg)
+                        update_progress(90.0, "GPT-SoVITS 설치 확인 완료!", f"경로: {sovits_dir}")
+
+                    # 2. Boot GPT-SoVITS server (90% -> 100%)
+                    ok = controller.start_sovits(
+                        cfg,
+                        progress_cb=lambda p, m: update_progress(p, f"3/3 · {m}", "고정 한국어 로토무 음성 준비 중..."),
+                        cancel_event=cancel_event,
+                    )
+                    if not ok:
+                        raise RuntimeError("GPT-SoVITS 음성 엔진이 정상적으로 켜지지 않았어요.")
+
+                    update_progress(100.0, "ROTOM SYSTEM ONLINE!", "로토무가 깨어났다로토! 메인 HUD를 열게요.")
+                    root.after(0, lambda: boot_face.set_mood("happy"))
+                    time.sleep(0.7)
+
+                    def _enter_hud() -> None:
+                        boot_face.stop()
+                        gate.destroy()
+                        show_main_hud()
+
+                    root.after(0, _enter_hud)
+
+                except Exception as exc:
+                    if cancel_event.is_set():
+                        return
+                    emit_log(f"[부트 게이트 오류] {exc}")
+
+                    def _show_err() -> None:
+                        boot_face.set_mood("alert")
+                        step_var.set("설치·기동 중 잠시 멈췄어요")
+                        detail_var.set(str(exc)[:110])
+                        retry_btn.pack(side="left", padx=6)
+
+                    root.after(0, _show_err)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        retry_btn.configure(command=start_boot_worker)
+        root.after(300, start_boot_worker)
+
+    # =========================================================================
+    # STAGE 2: FULL ROTOM SYSTEM CYBER-HUD DESKTOP WINDOW
+    # =========================================================================
+    def show_main_hud() -> None:
+        root.resizable(True, True)
+        root.geometry("1220x780")
+        root.minsize(1020, 680)
+
+        hud = tk.Frame(root, bg="#060d19")
+        hud.pack(fill="both", expand=True)
+
+        # ---- TOP HUD HEADER BAR ----
+        top_bar = tk.Frame(hud, bg="#081426", highlightthickness=1, highlightbackground="#16425b")
+        top_bar.pack(fill="x", padx=12, pady=(10, 8))
+
+        left_brand = tk.Frame(top_bar, bg="#081426")
+        left_brand.pack(side="left", padx=12, pady=8)
+        tk.Label(
+            left_brand,
+            text="⚡ ROTOM SYSTEM",
+            bg="#081426",
+            fg="#e0fcff",
+            font=(font_kr, 13, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            left_brand,
+            text="  ·  PERSONAL DESKTOP ASSISTANT  ● ONLINE",
+            bg="#081426",
+            fg="#34d399",
+            font=(font_mono, 9, "bold"),
+        ).pack(side="left", pady=(2, 0))
+
+        top_actions = tk.Frame(top_bar, bg="#081426")
+        top_actions.pack(side="right", padx=10, pady=6)
+
+        def open_settings_modal() -> None:
+            show_settings_dialog()
+
+        tk.Button(
+            top_actions,
+            text="⚙ BAZE AI · 설정",
+            command=open_settings_modal,
+            bg="#7c2d12",
+            fg="#ffedd5",
+            activebackground="#9a3412",
+            relief="flat",
+            font=(font_kr, 9, "bold"),
+            padx=11,
+            pady=4,
+            cursor="hand2",
+        ).pack(side="right", padx=(6, 0))
+
+        def preview_pinned_voice() -> None:
+            p = Path(cfg["ref_audio_path"])
+            if p.exists():
+                core.play_wav_file(p)
+                rotom_face.set_state("speaking")
+                root.after(2600, lambda: rotom_face.set_state("idle"))
+
+        tk.Button(
+            top_actions,
+            text="▶ 고정 목소리",
+            command=preview_pinned_voice,
+            bg="#112740",
+            fg="#bae6fd",
+            activebackground="#1a3b5e",
+            relief="flat",
+            font=(font_kr, 9),
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        ).pack(side="right", padx=4)
+
+        # ---- MAIN 3-COLUMN HUD BODY ----
+        body = tk.Frame(hud, bg="#060d19")
+        body.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        body.columnconfigure(0, weight=0, minsize=250)
+        body.columnconfigure(1, weight=1, minsize=390)
+        body.columnconfigure(2, weight=1, minsize=360)
+        body.rowconfigure(0, weight=1)
+
+        # === LEFT COLUMN: TELEMETRY & CONTROLS ===
+        left_col = tk.Frame(body, bg="#060d19")
+        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+
+        # Clock card
+        clock_card = tk.Frame(left_col, bg="#091628", highlightthickness=1, highlightbackground="#16425b", padx=14, pady=12)
+        clock_card.pack(fill="x", pady=(0, 10))
+        clock_var = tk.StringVar(value="00:00:00")
+        date_var = tk.StringVar(value="")
+        tk.Label(clock_card, textvariable=clock_var, bg="#091628", fg="#f0fdfa", font=(font_mono, 24, "bold")).pack(anchor="w")
+        tk.Label(clock_card, textvariable=date_var, bg="#091628", fg="#67e8f9", font=(font_kr, 9)).pack(anchor="w", pady=(2, 8))
+
+        ram_lbl_var = tk.StringVar(value="MEMORY 42%")
+        tk.Label(clock_card, textvariable=ram_lbl_var, bg="#091628", fg="#94a3b8", font=(font_mono, 8)).pack(anchor="w")
+        ram_bar = tk.Canvas(clock_card, width=215, height=8, bg="#050d18", highlightthickness=0)
+        ram_bar.pack(anchor="w", pady=(3, 0))
+        ram_rect = ram_bar.create_rectangle(0, 0, 90, 8, fill="#22d3ee", outline="")
+
+        def tick_clock() -> None:
+            if not hud.winfo_exists():
+                return
+            lt = time.localtime()
+            clock_var.set(time.strftime("%H:%M:%S", lt))
+            date_var.set(f"{lt.tm_year}.{lt.tm_mon:02d}.{lt.tm_mday:02d} ({WEEKDAYS_KO[lt.tm_wday]})")
+            mem = core.get_system_memory_percent()
+            ram_lbl_var.set(f"MEMORY  {mem}%")
+            ram_bar.coords(ram_rect, 0, 0, int(215 * mem / 100.0), 8)
+            root.after(1000, tick_clock)
+
+        tick_clock()
+
+        # System & Voice Diagnostics Card
+        diag_card = tk.Frame(left_col, bg="#091628", highlightthickness=1, highlightbackground="#16425b", padx=14, pady=12)
+        diag_card.pack(fill="x", pady=(0, 10))
+        tk.Label(diag_card, text="SYSTEM DIAGNOSTICS", bg="#091628", fg="#38e8ff", font=(font_mono, 9, "bold")).pack(anchor="w", pady=(0, 8))
+
+        ai_core_var = tk.StringVar()
+        stt_core_var = tk.StringVar()
+        sovits_core_var = tk.StringVar(value=f"GPT-SoVITS · :{cfg['port']} ONLINE")
+
+        def refresh_diag_labels() -> None:
+            if cfg.get("baze_mode") == "app":
+                ai_core_var.set("BAZE APP · 연결됨" if cfg.get("baze_app_url") else "BAZE APP · 주소 설정 필요")
+            else:
+                has_key = bool(cfg.get("baze_api_base") and cfg.get("baze_api_key"))
+                ai_core_var.set(f"BAZE AI · {cfg.get('baze_model', 'gpt-6-luna')}" if has_key else "BAZE AI · 키 입력 필요")
+            stt_core_var.set("BAZE · stt-async-v6" if cfg.get("stt_mode") == "baze" else "WINDOWS · 내장 음성인식")
+
+        refresh_diag_labels()
+
+        for title, var, col in (
+            ("NEURAL CORE", ai_core_var, "#67e8f9"),
+            ("SPEECH INPUT", stt_core_var, "#a5f3fc"),
+            ("VOICE SYNTH", sovits_core_var, "#fb923c"),
+        ):
+            tk.Label(diag_card, text=title, bg="#091628", fg="#64748b", font=(font_mono, 7, "bold")).pack(anchor="w")
+            tk.Label(diag_card, textvariable=var, bg="#091628", fg=col, font=(font_kr, 9, "bold")).pack(anchor="w", pady=(0, 6))
+
+        tk.Label(
+            diag_card,
+            text="🔒 고정 목소리: rotom_ko_ref.wav (+감정 4종)",
+            bg="#1d120a",
+            fg="#fed7aa",
+            font=(font_kr, 8),
+            padx=6,
+            pady=4,
+        ).pack(fill="x", pady=(4, 0))
+
+        # Persona & Options Card
+        persona_card = tk.Frame(left_col, bg="#091628", highlightthickness=1, highlightbackground="#16425b", padx=14, pady=12)
+        persona_card.pack(fill="both", expand=True)
+        tk.Label(persona_card, text="로토무 말투 & 옵션", bg="#091628", fg="#38e8ff", font=(font_kr, 9, "bold")).pack(anchor="w", pady=(0, 6))
+
+        persona_var = tk.StringVar(value=cfg.get("persona_style", "classic"))
+        for pid, (ptitle, _) in core.PERSONA_GUIDANCE.items():
+            tk.Radiobutton(
+                persona_card,
+                text=ptitle,
+                value=pid,
+                variable=persona_var,
+                command=lambda: (cfg.__setitem__("persona_style", persona_var.get()), core.save_config(cfg_path, cfg)),
+                bg="#091628",
+                fg="#e0f2fe",
+                selectcolor="#050d18",
+                activebackground="#091628",
+                activeforeground="#67e8f9",
+                font=(font_kr, 9),
+            ).pack(anchor="w", pady=1)
+
+        auto_speak_var = tk.BooleanVar(value=bool(cfg.get("auto_speak_replies", True)))
+        tk.Checkbutton(
+            persona_card,
+            text="답변 로토무 목소리로 자동 재생",
+            variable=auto_speak_var,
+            command=lambda: (cfg.__setitem__("auto_speak_replies", auto_speak_var.get()), core.save_config(cfg_path, cfg)),
+            bg="#091628",
+            fg="#fed7aa",
+            selectcolor="#050d18",
+            activebackground="#091628",
+            font=(font_kr, 9),
+        ).pack(anchor="w", pady=(8, 2))
+
+        startup_bat = core.get_startup_bat_path()
+        win_startup_var = tk.BooleanVar(value=bool(startup_bat and startup_bat.exists()))
+
+        def on_startup_toggle() -> None:
+            ok, msg = core.toggle_windows_startup(win_startup_var.get())
+            emit_log(msg)
+            if not ok:
+                win_startup_var.set(False)
+
+        tk.Checkbutton(
+            persona_card,
+            text="Windows 부팅 시 자동 실행",
+            variable=win_startup_var,
+            command=on_startup_toggle,
+            bg="#091628",
+            fg="#fde68a",
+            selectcolor="#050d18",
+            activebackground="#091628",
+            font=(font_kr, 9),
+        ).pack(anchor="w", pady=2)
+
+        # === CENTER COLUMN: ANIMATED ROTOM CORE ===
+        center_col = tk.Frame(body, bg="#060e1c", highlightthickness=1, highlightbackground="#16425b")
+        center_col.grid(row=0, column=1, sticky="nsew", padx=(0, 10))
+
+        # Mood selector pills at top of center
+        mood_bar = tk.Frame(center_col, bg="#060e1c")
+        mood_bar.pack(fill="x", padx=12, pady=(10, 0))
+        tk.Label(mood_bar, text="표정 전환:", bg="#060e1c", fg="#64748b", font=(font_kr, 8)).pack(side="left", padx=(0, 6))
+
+        status_title_var = tk.StringVar(value="LISTENING")
+        status_sub_var = tk.StringVar(value="듣고 있다로토...")
+
+        def poke_rotom() -> None:
+            next_mood = {"happy": "playful", "playful": "curious", "curious": "alert", "alert": "happy"}.get(
+                rotom_face.mood, "happy"
+            )
+            rotom_face.set_mood(next_mood)
+            lines = {
+                "happy": "찌릿! 기분 최고다로토!",
+                "playful": "히히, 간지럽다로토~!",
+                "curious": "음? 뭔가 궁금한 게 있나로토?",
+                "alert": "깜짝이야로토! 전기 충격 주의하라로토!",
+            }
+            status_sub_var.set(lines[next_mood])
+
+        rotom_face = RotomFaceCanvas(center_col, width=380, height=400, on_poke=poke_rotom)
+
+        for mk, mlbl in (("happy", "신남"), ("curious", "집중"), ("playful", "장난"), ("alert", "긴급")):
+            tk.Button(
+                mood_bar,
+                text=mlbl,
+                command=lambda m=mk: rotom_face.set_mood(m),
+                bg="#0d2238",
+                fg="#bae6fd",
+                activebackground="#16425b",
+                relief="flat",
+                font=(font_kr, 8),
+                padx=9,
+                pady=2,
+                cursor="hand2",
+            ).pack(side="left", padx=3)
+
+        rotom_face.pack(fill="both", expand=True, padx=6, pady=6)
+
+        # Status Pill
+        pill = tk.Frame(center_col, bg="#0b1a30", highlightthickness=1, highlightbackground="#1d4d6b", padx=20, pady=8)
+        pill.pack(pady=(0, 8))
+        tk.Label(pill, textvariable=status_title_var, bg="#0b1a30", fg="#e0fcff", font=(font_mono, 12, "bold")).pack()
+        tk.Label(pill, textvariable=status_sub_var, bg="#0b1a30", fg="#94a3b8", font=(font_kr, 9)).pack()
+
+        # Live Pipeline Badges: STT -> BAZE AI -> GPT-SoVITS
+        pipe_row = tk.Frame(center_col, bg="#060e1c")
+        pipe_row.pack(pady=(0, 12))
+        pipe_labels: dict[str, tk.Label] = {}
+        for idx, (pkey, ptext) in enumerate((("stt", "🎤 STT"), ("ai", "⚡ BAZE AI"), ("tts", "🔊 GPT-SoVITS"))):
+            if idx > 0:
+                tk.Label(pipe_row, text="→", bg="#060e1c", fg="#38bdf8", font=(font_mono, 10, "bold")).pack(side="left", padx=4)
+            lbl = tk.Label(
+                pipe_row,
+                text=ptext,
+                bg="#0a192e",
+                fg="#64748b",
+                font=(font_kr, 8, "bold"),
+                padx=10,
+                pady=4,
+                highlightthickness=1,
+                highlightbackground="#173852",
+            )
+            lbl.pack(side="left")
+            pipe_labels[pkey] = lbl
+
+        def set_pipeline_stage(stage: str, subtitle: str = "") -> None:
+            def _do() -> None:
+                for k, lbl in pipe_labels.items():
+                    active = k == stage
+                    lbl.configure(
+                        bg="#16425b" if active else "#0a192e",
+                        fg="#ffffff" if active else "#64748b",
+                        highlightbackground="#38e8ff" if active else "#173852",
+                    )
+                if stage == "stt":
+                    rotom_face.set_state("listening")
+                    status_title_var.set("RECORDING")
+                    status_sub_var.set(subtitle or "목소리를 듣고 있다로토...")
+                elif stage == "ai":
+                    rotom_face.set_state("thinking")
+                    status_title_var.set("THINKING")
+                    status_sub_var.set(subtitle or "BAZE AI로 생각 중이다로토...")
+                elif stage == "tts":
+                    rotom_face.set_state("speaking")
+                    status_title_var.set("SPEAKING")
+                    status_sub_var.set(subtitle or "로토무 목소리로 말하고 있다로토!")
+                else:
+                    rotom_face.set_state("idle")
+                    status_title_var.set("LISTENING")
+                    if subtitle:
+                        status_sub_var.set(subtitle)
+
+            root.after(0, _do)
+
+        # === RIGHT COLUMN: ROTOM CONSOLE (AI CHAT + DIRECT TTS) ===
+        right_col = tk.Frame(body, bg="#091628", highlightthickness=1, highlightbackground="#16425b")
+        right_col.grid(row=0, column=2, sticky="nsew")
+
+        con_hdr = tk.Frame(right_col, bg="#0b1c33", padx=12, pady=8)
+        con_hdr.pack(fill="x")
+        tk.Label(con_hdr, text="✨ ROTOM CONSOLE", bg="#0b1c33", fg="#67e8f9", font=(font_mono, 10, "bold")).pack(side="left")
+
+        mode_container = tk.Frame(right_col, bg="#091628")
+        mode_container.pack(fill="both", expand=True)
+
+        chat_view = tk.Frame(mode_container, bg="#091628")
+        tts_view = tk.Frame(mode_container, bg="#091628")
+
+        def switch_console(mode: str) -> None:
+            if mode == "chat":
+                tts_view.pack_forget()
+                chat_view.pack(fill="both", expand=True)
+                btn_tab_chat.configure(bg="#154060", fg="#ffffff")
+                btn_tab_tts.configure(bg="#0a1628", fg="#94a3b8")
+            else:
+                chat_view.pack_forget()
+                tts_view.pack(fill="both", expand=True)
+                btn_tab_tts.configure(bg="#154060", fg="#ffffff")
+                btn_tab_chat.configure(bg="#0a1628", fg="#94a3b8")
+
+        btn_tab_tts = tk.Button(
+            con_hdr,
+            text="🔊 문장 읽기",
+            command=lambda: switch_console("tts"),
+            bg="#0a1628",
+            fg="#94a3b8",
+            relief="flat",
+            font=(font_kr, 8, "bold"),
             padx=8,
             pady=3,
             cursor="hand2",
-        ).pack(side="left", padx=(0, 6))
+        )
+        btn_tab_tts.pack(side="right", padx=(4, 0))
 
-    make_entry_row(sec_ai, 1, "AI API 주소", ai_url_var)
-    make_entry_row(sec_ai, 2, "AI 모델 이름", ai_model_var)
-    make_entry_row(sec_ai, 3, "AI API 키 (Ollama 불필요)", ai_key_var, show="*")
-    make_entry_row(sec_ai, 4, "STT 주소 (비우면 AI 주소)", stt_url_var)
+        btn_tab_chat = tk.Button(
+            con_hdr,
+            text="💬 BAZE AI 대화",
+            command=lambda: switch_console("chat"),
+            bg="#154060",
+            fg="#ffffff",
+            relief="flat",
+            font=(font_kr, 8, "bold"),
+            padx=8,
+            pady=3,
+            cursor="hand2",
+        )
+        btn_tab_chat.pack(side="right")
 
-    stt_row = tk.Frame(sec_ai, bg="#0a182b")
-    stt_row.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(5, 2))
-    tk.Label(stt_row, text="마이크 음성 인식:", bg="#0a182b", fg="#cbd5e1", font=(font_family, 9)).pack(side="left", padx=(0, 8))
-    tk.Radiobutton(
-        stt_row,
-        text="Whisper API (OpenAI / 로컬 Whisper)",
-        value="api",
-        variable=stt_mode_var,
-        bg="#0a182b",
-        fg="#e0f2fe",
-        selectcolor="#050d18",
-        font=(font_family, 9),
-    ).pack(side="left", padx=(0, 12))
-    tk.Radiobutton(
-        stt_row,
-        text="Windows 내장 음성 인식 (키 불필요)",
-        value="windows",
-        variable=stt_mode_var,
-        bg="#0a182b",
-        fg="#e0f2fe",
-        selectcolor="#050d18",
-        font=(font_family, 9),
-    ).pack(side="left")
+        # -- Chat View --
+        chat_box = scrolledtext.ScrolledText(
+            chat_view,
+            bg="#050d18",
+            fg="#e2f3ff",
+            relief="flat",
+            font=(font_kr, 10),
+            wrap="word",
+            state="disabled",
+            padx=12,
+            pady=10,
+        )
+        chat_box.pack(fill="both", expand=True, padx=10, pady=(10, 6))
+        chat_box.tag_configure("user", foreground="#67e8f9", font=(font_kr, 9, "bold"))
+        chat_box.tag_configure("rotom", foreground="#fb923c", font=(font_kr, 9, "bold"))
+        chat_box.tag_configure("body", foreground="#e6f4fa", font=(font_kr, 10))
+        chat_box.tag_configure("sys", foreground="#94a3b8", font=(font_kr, 8))
 
-    tk.Button(
-        cfg_scroll,
-        text="💾 설정 저장",
-        command=lambda: (collect_cfg(), append_log(f"설정을 저장했어요: {cfg_path}")),
-        bg="#0284c7",
-        fg="#ffffff",
-        relief="flat",
-        font=(font_family, 10, "bold"),
-        padx=18,
-        pady=7,
-        cursor="hand2",
-    ).pack(anchor="e")
+        def append_chat(role: str, text: str, mood: str = "happy") -> None:
+            def _do() -> None:
+                chat_box.configure(state="normal")
+                if role == "user":
+                    chat_box.insert("end", "나\n", "user")
+                    chat_box.insert("end", f"{text}\n\n", "body")
+                elif role == "rotom":
+                    mlbl = core.PINNED_EMOTIONS.get(mood, core.PINNED_EMOTIONS["default"])["label"]
+                    chat_box.insert("end", f"⚡ ROTOM · {mlbl}\n", "rotom")
+                    chat_box.insert("end", f"{text}\n\n", "body")
+                else:
+                    chat_box.insert("end", f"• {text}\n\n", "sys")
+                chat_box.see("end")
+                chat_box.configure(state="disabled")
 
-    append_log(f"고정 참조 음성 폴더: {ref_dir}")
-    if cfg.get("gpt_sovits_dir"):
-        append_log(f"감지된 GPT-SoVITS 폴더: {cfg['gpt_sovits_dir']}")
-    else:
-        append_log("GPT-SoVITS 폴더가 아직 감지되지 않았어요. [⚙ 설정] 탭에서 폴더를 한 번만 지정해 주세요.")
+            root.after(0, _do)
 
-    def on_close() -> None:
+        append_chat(
+            "rotom",
+            "안녕하다로토! GPT-SoVITS 엔진과 고정 로토무 목소리가 준비됐다로토! 아래에서 바로 말을 걸거나 🎤 음성 버튼으로 질문해 달라로토!",
+            "happy",
+        )
+
+        # Quick prompts
+        quick_frame = tk.Frame(chat_view, bg="#091628")
+        quick_frame.pack(fill="x", padx=10, pady=(0, 6))
+        for qtxt in ("로토무 자기소개 해줘", "집중해서 코딩할 팁 알려줘", "오늘 기분 전환할 아이디어?"):
+            tk.Button(
+                quick_frame,
+                text=qtxt,
+                command=lambda q=qtxt: send_chat(q),
+                bg="#0c1f36",
+                fg="#bae6fd",
+                activebackground="#15385c",
+                relief="flat",
+                anchor="w",
+                font=(font_kr, 8),
+                padx=8,
+                pady=4,
+                cursor="hand2",
+            ).pack(fill="x", pady=2)
+
+        input_row = tk.Frame(chat_view, bg="#091628")
+        input_row.pack(fill="x", padx=10, pady=(2, 4))
+
+        chat_var = tk.StringVar()
+        chat_entry = tk.Entry(
+            input_row,
+            textvariable=chat_var,
+            bg="#050d18",
+            fg="#ffffff",
+            insertbackground="#67e8f9",
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground="#1e4968",
+            font=(font_kr, 10),
+        )
+        chat_entry.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 6))
+
+        busy = {"flag": False}
+
+        def set_busy(is_busy: bool) -> None:
+            busy["flag"] = is_busy
+            root.after(0, lambda: send_btn.configure(state="disabled" if is_busy else "normal"))
+
+        def send_chat(override: str | None = None) -> None:
+            if busy["flag"]:
+                return
+            msg = (override if override is not None else chat_var.get()).strip()
+            if not msg:
+                return
+            if override is None:
+                chat_var.set("")
+
+            if cfg.get("baze_mode") == "direct" and (not cfg.get("baze_api_base") or not cfg.get("baze_api_key")):
+                append_chat("sys", "먼저 상단 [⚙ BAZE AI · 설정]에서 BAZE AI API 주소와 키(또는 BAZE 앱 주소)를 입력해 주세요.")
+                open_settings_modal()
+                return
+            if cfg.get("baze_mode") == "app" and not cfg.get("baze_app_url"):
+                append_chat("sys", "먼저 상단 [⚙ BAZE AI · 설정]에서 BAZE 앱 주소를 입력해 주세요.")
+                open_settings_modal()
+                return
+
+            append_chat("user", msg)
+            set_busy(True)
+            set_pipeline_stage("ai", "BAZE AI가 대답을 생각 중이다로토...")
+
+            def _worker() -> None:
+                try:
+                    mood, reply = controller.ask_rotom_baze(cfg, msg)
+                    root.after(0, lambda: rotom_face.set_mood(mood))
+                    append_chat("rotom", reply, mood)
+                    if cfg.get("auto_speak_replies", True):
+                        set_pipeline_stage("tts", reply[:36] + ("..." if len(reply) > 36 else ""))
+                        wav_path = controller.synthesize(cfg, reply, mood)
+                        core.play_wav_file(wav_path)
+                        time.sleep(min(6.0, max(1.8, len(reply) * 0.08)))
+                    set_pipeline_stage("idle", "듣고 있다로토...")
+                except Exception as exc:
+                    append_chat("sys", str(exc))
+                    root.after(0, lambda: rotom_face.set_mood("alert"))
+                    set_pipeline_stage("idle", "잠시 오류가 났다로토...")
+                finally:
+                    set_busy(False)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def on_mic() -> None:
+            if busy["flag"] and not recorder.recording:
+                return
+            if cfg.get("stt_mode") == "windows":
+                set_busy(True)
+                set_pipeline_stage("stt", "Windows 음성 인식으로 듣는 중...")
+                mic_btn.configure(text="🎙", bg="#dc2626")
+
+                def _w() -> None:
+                    try:
+                        spoken = core.windows_speech_recognize_once(12)
+                        root.after(0, lambda: mic_btn.configure(text="🎤", bg="#0f766e"))
+                        set_busy(False)
+                        send_chat(spoken)
+                    except Exception as exc:
+                        append_chat("sys", str(exc))
+                        root.after(0, lambda: mic_btn.configure(text="🎤", bg="#0f766e"))
+                        set_pipeline_stage("idle", "듣고 있다로토...")
+                        set_busy(False)
+
+                threading.Thread(target=_w, daemon=True).start()
+                return
+
+            if not recorder.recording:
+                try:
+                    recorder.start()
+                    mic_btn.configure(text="⏹", bg="#dc2626")
+                    set_pipeline_stage("stt", "녹음 중! 말을 마치면 ⏹ 버튼을 눌러 달라로토!")
+                except Exception as exc:
+                    append_chat("sys", str(exc))
+            else:
+                mic_btn.configure(text="…", bg="#b45309")
+                set_pipeline_stage("stt", "BAZE 음성 인식으로 변환 중...")
+
+                def _done() -> None:
+                    try:
+                        rec_wav = core.get_app_data_dir() / "outputs" / "mic_question.wav"
+                        recorder.stop_and_save(rec_wav)
+                        spoken = controller.transcribe_audio_baze(cfg, rec_wav)
+                        root.after(0, lambda: mic_btn.configure(text="🎤", bg="#0f766e"))
+                        send_chat(spoken)
+                    except Exception as exc:
+                        append_chat("sys", str(exc))
+                        root.after(0, lambda: mic_btn.configure(text="🎤", bg="#0f766e"))
+                        set_pipeline_stage("idle", "듣고 있다로토...")
+
+                threading.Thread(target=_done, daemon=True).start()
+
+        mic_btn = tk.Button(
+            input_row,
+            text="🎤",
+            command=on_mic,
+            bg="#0f766e",
+            fg="#ffffff",
+            activebackground="#14b8a6",
+            relief="flat",
+            font=(font_kr, 10, "bold"),
+            padx=10,
+            pady=5,
+            cursor="hand2",
+        )
+        mic_btn.pack(side="left", padx=(0, 5))
+
+        send_btn = tk.Button(
+            input_row,
+            text="전송",
+            command=send_chat,
+            bg="#ea580c",
+            fg="#ffffff",
+            activebackground="#f97316",
+            relief="flat",
+            font=(font_kr, 9, "bold"),
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        )
+        send_btn.pack(side="left")
+
+        chat_entry.bind("<Return>", lambda _e: send_chat())
+
+        tk.Label(
+            chat_view,
+            text="BAZE AI가 답해요. 틀릴 수 있어요.",
+            bg="#091628",
+            fg="#475569",
+            font=(font_kr, 8),
+        ).pack(anchor="w", padx=12, pady=(0, 8))
+
+        # -- Direct TTS View --
+        tk.Label(
+            tts_view,
+            text="원하는 한국어 문장을 고정 로토무 목소리로 바로 읽어 줘요.",
+            bg="#091628",
+            fg="#bae6fd",
+            font=(font_kr, 9),
+        ).pack(anchor="w", padx=12, pady=(12, 8))
+
+        emo_var = tk.StringVar(value="default")
+        emo_wrap = tk.Frame(tts_view, bg="#091628")
+        emo_wrap.pack(fill="x", padx=12, pady=(0, 8))
+        for k, meta in core.PINNED_EMOTIONS.items():
+            tk.Radiobutton(
+                emo_wrap,
+                text=meta["label"],
+                value=k,
+                variable=emo_var,
+                bg="#091628",
+                fg="#e0f2fe",
+                selectcolor="#050d18",
+                font=(font_kr, 8),
+            ).pack(side="left", padx=(0, 6))
+
+        tts_box = tk.Text(
+            tts_view,
+            height=7,
+            bg="#050d18",
+            fg="#ffffff",
+            insertbackground="#67e8f9",
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground="#1e4968",
+            font=(font_kr, 10),
+            padx=10,
+            pady=8,
+        )
+        tts_box.insert("1.0", "안녕하다로토! GPT-SoVITS랑 BAZE AI가 연결됐다로토!")
+        tts_box.pack(fill="x", padx=12, pady=(0, 10))
+
+        def speak_direct() -> None:
+            txt = tts_box.get("1.0", "end").strip()
+            if not txt:
+                return
+            emo = emo_var.get()
+            set_pipeline_stage("tts", "고정 로토무 목소리로 합성 중...")
+
+            def _w() -> None:
+                try:
+                    wav_path = controller.synthesize(cfg, txt, emo)
+                    core.play_wav_file(wav_path)
+                    time.sleep(min(5.0, max(1.5, len(txt) * 0.08)))
+                except Exception as exc:
+                    append_chat("sys", str(exc))
+                finally:
+                    set_pipeline_stage("idle", "듣고 있다로토...")
+
+            threading.Thread(target=_w, daemon=True).start()
+
+        tk.Button(
+            tts_view,
+            text="🔊 로토무 목소리로 말하기",
+            command=speak_direct,
+            bg="#0284c7",
+            fg="#ffffff",
+            activebackground="#0ea5e9",
+            relief="flat",
+            font=(font_kr, 10, "bold"),
+            padx=16,
+            pady=8,
+            cursor="hand2",
+        ).pack(anchor="w", padx=12)
+
+        switch_console("chat")
+
+        # ---- SETTINGS MODAL DIALOG (BAZE AI API + GPT-SoVITS) ----
+        def show_settings_dialog() -> None:
+            dlg = tk.Toplevel(root)
+            dlg.title("BAZE AI · GPT-SoVITS 설정")
+            dlg.geometry("580x500")
+            dlg.configure(bg="#081426")
+            dlg.transient(root)
+            dlg.grab_set()
+
+            wrap = tk.Frame(dlg, bg="#081426", padx=18, pady=14)
+            wrap.pack(fill="both", expand=True)
+
+            tk.Label(
+                wrap,
+                text="⚡ BAZE AI 연결 설정 (로컬 LLM 미사용)",
+                bg="#081426",
+                fg="#67e8f9",
+                font=(font_kr, 11, "bold"),
+            ).pack(anchor="w", pady=(0, 8))
+
+            mode_var = tk.StringVar(value=cfg.get("baze_mode", "direct"))
+            m_row = tk.Frame(wrap, bg="#081426")
+            m_row.pack(fill="x", pady=(0, 8))
+            tk.Radiobutton(
+                m_row,
+                text="BAZE AI API 직접 연결",
+                value="direct",
+                variable=mode_var,
+                bg="#081426",
+                fg="#e0f2fe",
+                selectcolor="#050d18",
+                font=(font_kr, 9, "bold"),
+            ).pack(side="left", padx=(0, 14))
+            tk.Radiobutton(
+                m_row,
+                text="배포된 BAZE 앱 주소 연결 (키 입력 불필요)",
+                value="app",
+                variable=mode_var,
+                bg="#081426",
+                fg="#fed7aa",
+                selectcolor="#050d18",
+                font=(font_kr, 9, "bold"),
+            ).pack(side="left")
+
+            base_var = tk.StringVar(value=cfg.get("baze_api_base", ""))
+            key_var = tk.StringVar(value=cfg.get("baze_api_key", ""))
+            model_var = tk.StringVar(value=cfg.get("baze_model", "gpt-6-luna"))
+            app_url_var = tk.StringVar(value=cfg.get("baze_app_url", ""))
+            stt_var = tk.StringVar(value=cfg.get("stt_mode", "baze"))
+
+            def add_field(lbl: str, var: tk.StringVar, show: str = "") -> None:
+                tk.Label(wrap, text=lbl, bg="#081426", fg="#cbd5e1", font=(font_kr, 8)).pack(anchor="w", pady=(4, 1))
+                tk.Entry(
+                    wrap,
+                    textvariable=var,
+                    show=show,
+                    bg="#050d18",
+                    fg="#ffffff",
+                    insertbackground="#67e8f9",
+                    relief="flat",
+                    highlightthickness=1,
+                    highlightbackground="#1e4968",
+                    font=(font_kr, 9),
+                ).pack(fill="x", ipady=4)
+
+            add_field("BAZE AI API 주소 (직접 연결 시)", base_var)
+            add_field("BAZE API 키 (내 PC에만 안전하게 저장됨)", key_var, show="*")
+
+            tk.Label(wrap, text="BAZE AI 모델 선택", bg="#081426", fg="#cbd5e1", font=(font_kr, 8)).pack(anchor="w", pady=(6, 2))
+            mod_row = tk.Frame(wrap, bg="#081426")
+            mod_row.pack(fill="x")
+            for mid, mdesc in core.BAZE_LLM_MODELS:
+                tk.Radiobutton(
+                    mod_row,
+                    text=mid,
+                    value=mid,
+                    variable=model_var,
+                    bg="#081426",
+                    fg="#bae6fd",
+                    selectcolor="#050d18",
+                    font=(font_mono, 8),
+                ).pack(side="left", padx=(0, 12))
+
+            add_field("배포된 BAZE 앱 주소 (예: https://rotomoo.baze.cloud)", app_url_var)
+
+            tk.Label(wrap, text="음성 질문 인식(STT) 방식", bg="#081426", fg="#cbd5e1", font=(font_kr, 8)).pack(anchor="w", pady=(8, 2))
+            s_row = tk.Frame(wrap, bg="#081426")
+            s_row.pack(fill="x")
+            tk.Radiobutton(
+                s_row,
+                text="BAZE 고정밀 한국어 STT (stt-async-v6)",
+                value="baze",
+                variable=stt_var,
+                bg="#081426",
+                fg="#e0f2fe",
+                selectcolor="#050d18",
+                font=(font_kr, 9),
+            ).pack(side="left", padx=(0, 12))
+            tk.Radiobutton(
+                s_row,
+                text="Windows 내장 음성 인식",
+                value="windows",
+                variable=stt_var,
+                bg="#081426",
+                fg="#e0f2fe",
+                selectcolor="#050d18",
+                font=(font_kr, 9),
+            ).pack(side="left")
+
+            tk.Label(
+                wrap,
+                text=f"설치된 GPT-SoVITS: {cfg.get('gpt_sovits_dir', '')}",
+                bg="#081426",
+                fg="#64748b",
+                font=(font_kr, 8),
+            ).pack(anchor="w", pady=(12, 8))
+
+            def save_and_close() -> None:
+                cfg["baze_mode"] = mode_var.get()
+                cfg["baze_api_base"] = base_var.get().strip()
+                cfg["baze_api_key"] = key_var.get().strip()
+                cfg["baze_model"] = model_var.get().strip() or "gpt-6-luna"
+                cfg["baze_app_url"] = app_url_var.get().strip()
+                cfg["stt_mode"] = stt_var.get()
+                core.save_config(cfg_path, cfg)
+                refresh_diag_labels()
+                dlg.destroy()
+
+            btns = tk.Frame(wrap, bg="#081426")
+            btns.pack(fill="x", side="bottom")
+            tk.Button(
+                btns,
+                text="저장",
+                command=save_and_close,
+                bg="#ea580c",
+                fg="#ffffff",
+                relief="flat",
+                font=(font_kr, 9, "bold"),
+                padx=18,
+                pady=6,
+                cursor="hand2",
+            ).pack(side="right")
+            tk.Button(
+                btns,
+                text="취소",
+                command=dlg.destroy,
+                bg="#1e293b",
+                fg="#cbd5e1",
+                relief="flat",
+                font=(font_kr, 9),
+                padx=14,
+                pady=6,
+                cursor="hand2",
+            ).pack(side="right", padx=(0, 8))
+
+        def on_close_hud() -> None:
+            cancel_event.set()
+            rotom_face.stop()
+            controller.stop_all()
+            root.destroy()
+
+        root.protocol("WM_DELETE_WINDOW", on_close_hud)
+
+    def on_close_root() -> None:
+        cancel_event.set()
         controller.stop_all()
         root.destroy()
 
-    root.protocol("WM_DELETE_WINDOW", on_close)
-
-    if (auto_start_cli or cfg.get("auto_start_on_open")) and cfg.get("gpt_sovits_dir"):
-        root.after(400, start_sequence)
-
+    root.protocol("WM_DELETE_WINDOW", on_close_root)
+    show_boot_gate()
     root.mainloop()
     return 0
 
 
 def run_selftest() -> int:
-    """GUI 없이 STT → 로토무 AI(감정 파싱) → GPT-SoVITS 감정별 음성 합성 전체 파이프라인을 검증한다."""
+    """Range 이어받기 다운로드, BAZE AI 직접 연결(gpt-6-luna + stt-async-v6), BAZE 앱 연결, GPT-SoVITS 합성 검증."""
     import http.server
     import socketserver
 
-    project_root = find_project_root()
-    ref_dir = ensure_pinned_refs(project_root)
-    assert (ref_dir / "rotom_ko_ref.wav").exists(), f"missing ref clip in {ref_dir}"
-    for key in ("happy", "curious", "playful", "alert"):
-        assert (ref_dir / PINNED_EMOTIONS[key]["file"]).exists(), f"missing {key} ref clip"
+    project_root = core.find_project_root()
+    ref_dir = core.ensure_pinned_refs(project_root)
+    sample_wav = (ref_dir / "rotom_ko_ref.wav").read_bytes()
+    fake_pkg = b"ROTOM_SOVITS_PKG_" * 5000  # ~85 KB mock package for Range resume test
 
-    captured: dict = {}
+    captured: dict = {"polls": 0}
 
-    class MockUnifiedHandler(http.server.BaseHTTPRequestHandler):
+    class MockServer(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
             pass
 
         def do_GET(self) -> None:
-            if self.path.startswith("/set_gpt_weights") or self.path.startswith("/set_sovits_weights"):
-                captured.setdefault("weights", []).append(self.path)
+            if self.path == "/pkg.7z":
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    start = int(rng.split("=", 1)[1].split("-")[0])
+                    chunk = fake_pkg[start:]
+                    self.send_response(206)
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(fake_pkg)))
+                self.end_headers()
+                self.wfile.write(fake_pkg)
+                return
+
+            if "/audio/transcriptions/op-123/" in self.path:
+                captured["polls"] += 1
+                payload = {"status": "completed", "text": "로토무 BAZE AI 연결 확인해 줘"}
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"ok")
@@ -1686,97 +1223,97 @@ def run_selftest() -> int:
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
-            if self.path.endswith("/audio/transcriptions"):
-                captured["stt_bytes"] = len(raw)
-                resp = json.dumps({"text": "로토무 오늘 기분 어때?"}, ensure_ascii=False).encode("utf-8")
+            if self.path.endswith("/audio/transcriptions/"):
+                body = json.dumps({"operation_id": "op-123", "status": "processing"}).encode("utf-8")
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(resp)
+                self.wfile.write(body)
                 return
-
             if self.path.endswith("/chat/completions"):
-                captured["ai_req"] = json.loads(raw.decode("utf-8"))
-                resp = json.dumps(
-                    {
-                        "choices": [
-                            {
-                                "message": {
-                                    "role": "assistant",
-                                    "content": "[PLAYFUL] 히히! EXE 안에서 바로 대답한다로토!",
-                                }
-                            }
-                        ]
-                    },
-                    ensure_ascii=False,
-                ).encode("utf-8")
+                captured["baze_model"] = json.loads(raw.decode("utf-8")).get("model")
+                resp = {"choices": [{"message": {"content": "[CURIOUS] 찌릿! BAZE AI랑 완벽하게 연결됐다로토!"}}]}
+                body = json.dumps(resp, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(resp)
+                self.wfile.write(body)
                 return
-
-            body = json.loads(raw.decode("utf-8"))
-            captured["tts_payload"] = body
-            wav = (ref_dir / "rotom_ko_ref.wav").read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "audio/wav")
-            self.send_header("Content-Length", str(len(wav)))
+            if self.path == "/api/rotom/chat":
+                sse = 'data: {"mood":"happy"}\n\ndata: {"delta":"BAZE 앱 모드도 잘 된다로토!"}\n\ndata: {"done":true}\n\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(sse.encode("utf-8"))
+                return
+            if self.path == "/tts":
+                captured["tts_ref"] = json.loads(raw.decode("utf-8")).get("ref_audio_path")
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(sample_wav)))
+                self.end_headers()
+                self.wfile.write(sample_wav)
+                return
+            self.send_response(404)
             self.end_headers()
-            self.wfile.write(wav)
 
-    with socketserver.TCPServer(("127.0.0.1", 0), MockUnifiedHandler) as httpd:
+    with socketserver.TCPServer(("127.0.0.1", 0), MockServer) as httpd:
         port = httpd.server_address[1]
         t = threading.Thread(target=httpd.serve_forever, daemon=True)
         t.start()
         try:
-            logs: list[str] = []
-            ctrl = RotomServiceController(logs.append)
             with tempfile.TemporaryDirectory() as tmp:
+                # 1. Test Range resume download + progress callback
+                dl_dest = Path(tmp) / "pkg.7z"
+                dl_dest.with_suffix(".7z.part").write_bytes(fake_pkg[:20000])
+                progress_hits: list[int] = []
+                core.download_file_with_resume(
+                    f"http://127.0.0.1:{port}/pkg.7z",
+                    dl_dest,
+                    progress_cb=lambda d, tot, _s: progress_hits.append(d),
+                )
+                assert dl_dest.read_bytes() == fake_pkg
+
+                # 2. Test BAZE Direct AI (stt-async-v6 poll + gpt-6-luna + curious ref TTS)
+                ctrl = core.RotomServiceController(lambda _m: None)
                 cfg = {
-                    "gpt_sovits_dir": tmp,
-                    "python_bin": sys.executable,
                     "host": "127.0.0.1",
                     "port": port,
-                    "gpt_weights": "GPT_weights_v2/rotom_ko-e15.ckpt",
-                    "sovits_weights": "SoVITS_weights_v2/rotom_ko_e8_s120.pth",
                     "ref_audio_path": str(ref_dir / "rotom_ko_ref.wav"),
-                    "prompt_text": PINNED_EMOTIONS["default"]["prompt"],
+                    "prompt_text": core.PINNED_EMOTIONS["default"]["prompt"],
                     "emotion_refs": {
-                        "playful": {
-                            "ref_audio_path": str(ref_dir / "rotom_ko_playful.wav"),
-                            "prompt_text": PINNED_EMOTIONS["playful"]["prompt"],
+                        "curious": {
+                            "ref_audio_path": str(ref_dir / "rotom_ko_curious.wav"),
+                            "prompt_text": core.PINNED_EMOTIONS["curious"]["prompt"],
                         }
                     },
-                    "prompt_lang": "ko",
-                    "text_lang": "ko",
-                    "speed_factor": 1.05,
-                    "persona_style": "classic",
-                    "ai_base_url": f"http://127.0.0.1:{port}/v1",
-                    "ai_api_key": "test-key",
-                    "ai_model": "qwen2.5:7b",
-                    "stt_base_url": f"http://127.0.0.1:{port}/v1",
-                    "stt_model": "whisper-1",
+                    "baze_mode": "direct",
+                    "baze_api_base": f"http://127.0.0.1:{port}",
+                    "baze_api_key": "test-baze-key",
+                    "baze_model": "gpt-6-luna",
+                    "baze_app_url": f"http://127.0.0.1:{port}",
                 }
-                assert ctrl.start_sovits(cfg), f"start_sovits failed: {logs}"
-                question = ctrl.transcribe_audio(cfg, ref_dir / "rotom_ko_happy.wav")
-                assert question == "로토무 오늘 기분 어때?"
-                mood, reply = ctrl.ask_rotom_ai(cfg, question)
-                assert mood == "playful" and "EXE 안에서" in reply
-                out = ctrl.synthesize(cfg, reply, mood)
-                assert out.exists() and out.stat().st_size > 1000
-                assert captured["tts_payload"]["ref_audio_path"].endswith("rotom_ko_playful.wav")
-                assert len(captured.get("weights", [])) == 2
+                q = ctrl.transcribe_audio_baze(cfg, ref_dir / "rotom_ko_happy.wav")
+                assert q == "로토무 BAZE AI 연결 확인해 줘"
+                mood, reply = ctrl.ask_rotom_baze(cfg, q)
+                assert mood == "curious" and "BAZE AI" in reply
+                wav_out = ctrl.synthesize(cfg, reply, mood)
+                assert wav_out.exists() and captured["tts_ref"].endswith("rotom_ko_curious.wav")
+
+                # 3. Test BAZE App URL SSE mode
+                cfg["baze_mode"] = "app"
+                m2, r2 = ctrl.ask_rotom_baze(cfg, "안녕")
+                assert m2 == "happy" and "BAZE 앱 모드" in r2
+
                 print(
                     json.dumps(
                         {
                             "selftest": "PASS",
-                            "stt_question": question,
-                            "detected_mood": mood,
-                            "reply": reply,
-                            "matched_ref": Path(captured["tts_payload"]["ref_audio_path"]).name,
-                            "wav_bytes": out.stat().st_size,
-                            "weights_loaded": len(captured["weights"]),
+                            "range_resume_bytes": len(fake_pkg),
+                            "baze_model": captured["baze_model"],
+                            "stt_polls": captured["polls"],
+                            "matched_ref": Path(captured["tts_ref"]).name,
+                            "baze_app_reply": r2,
                         },
                         ensure_ascii=False,
                     )
@@ -1787,14 +1324,12 @@ def run_selftest() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=APP_NAME)
-    parser.add_argument("--auto", action="store_true", help="실행 즉시 GPT-SoVITS 자동 시작")
-    parser.add_argument("--selftest", action="store_true", help="GUI 없이 STT→AI→TTS 파이프라인 자체 검증")
+    parser = argparse.ArgumentParser(description=APP_TITLE)
+    parser.add_argument("--selftest", action="store_true", help="다운로드·BAZE AI·GPT-SoVITS 파이프라인 자체 검증")
     args = parser.parse_args()
-
     if args.selftest:
         return run_selftest()
-    return run_gui(auto_start_cli=args.auto)
+    return run_gui()
 
 
 if __name__ == "__main__":
