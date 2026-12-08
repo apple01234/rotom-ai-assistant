@@ -1,1 +1,8 @@
-{ "data": { "tables": [] }, "secrets": ["ADMIN_TOKEN"] }
+{
+  "data": {
+    "tables": [
+      { "name": "rotom_messages", "label": "로토무 대화 기록" }
+    ]
+  },
+  "secrets": ["ADMIN_TOKEN", "BAZE_API_KEY"]
+}
