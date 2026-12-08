@@ -32,6 +32,9 @@ jobs:
             --onefile `
             --windowed `
             --name RotomLauncher `
+            --paths launcher `
+            --hidden-import rotom_core `
+            --hidden-import rotom_canvas `
             --distpath launcher/dist `
             --add-data "gpt-sovits/ref;rotom_ref" `
             launcher/rotom_launcher.py

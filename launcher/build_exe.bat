@@ -17,6 +17,9 @@ python -m PyInstaller ^
   --onefile ^
   --windowed ^
   --name RotomLauncher ^
+  --paths launcher ^
+  --hidden-import rotom_core ^
+  --hidden-import rotom_canvas ^
   --distpath launcher\dist ^
   --workpath launcher\build ^
   --specpath launcher ^
