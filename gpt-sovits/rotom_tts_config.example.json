@@ -6,26 +6,26 @@
   "gpt_weights": "GPT_weights_v2/rotom_ko-e15.ckpt",
   "sovits_weights": "SoVITS_weights_v2/rotom_ko_e8_s120.pth",
   "ref_audio_path": "gpt-sovits/ref/rotom_ko_ref.wav",
-  "prompt_text": "안녕하다로토! 네 컴퓨터에 이식된 로토무 시스템이다로토!",
+  "prompt_text": "자, 얘들아, 이번 포켓 문제는 바로 내가 낼 거다로토! 오늘 이야기에서 나랑 싸우는 상대는 누굴까로토?",
   "emotion_refs": {
     "happy": {
       "ref_audio_path": "gpt-sovits/ref/rotom_ko_happy.wav",
-      "prompt_text": "와아! 기분 최고다로토!"
-    },
-    "playful": {
-      "ref_audio_path": "gpt-sovits/ref/rotom_ko_playful.wav",
-      "prompt_text": "히히, 내 전기 장난 한 번 볼래로토?"
+      "prompt_text": "자, 얘들아, 이번 포켓 문제는 바로 내가 낼 거다로토!"
     },
     "curious": {
       "ref_audio_path": "gpt-sovits/ref/rotom_ko_curious.wav",
-      "prompt_text": "음? 그건 어떤 원리인지 궁금하다로토!"
+      "prompt_text": "오늘 이야기에서 나랑 싸우는 상대는 누굴까로토?"
+    },
+    "playful": {
+      "ref_audio_path": "gpt-sovits/ref/rotom_ko_playful.wav",
+      "prompt_text": "지우, 키아웨, 나몰빼미, 피카츄. 정답은 마지막에 알려 줄게로토!"
     },
     "alert": {
       "ref_audio_path": "gpt-sovits/ref/rotom_ko_alert.wav",
-      "prompt_text": "찌릿! 지금 당장 확인해 보라로토!"
+      "prompt_text": "난 잘못한 거 없다로토! 두 번째 시즌 제6화, 인어 목걸이 사건에선"
     }
   },
   "prompt_lang": "ko",
   "text_lang": "ko",
-  "speed_factor": 1.08
+  "speed_factor": 1.05
 }

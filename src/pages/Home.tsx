@@ -35,13 +35,30 @@ const POKE_LINES = [
 const DEFAULT_VOICE_CONFIG: VoiceConfig = {
   personaStyle: "classic",
   sttEngine: "server",
-  ttsEngine: "gemini",
+  ttsEngine: "gpt-sovits",
   gptSovitsUrl: "http://127.0.0.1:9880",
   refAudioPath: "gpt-sovits/ref/rotom_ko_ref.wav",
-  promptText: "안녕하다로토! 네 컴퓨터에 이식된 로토무 시스템이다로토!",
-  speedFactor: 1.08,
+  promptText: "자, 얘들아, 이번 포켓 문제는 바로 내가 낼 거다로토! 오늘 이야기에서 나랑 싸우는 상대는 누굴까로토?",
+  speedFactor: 1.05,
   fallbackToGemini: true,
-  emotionRefs: {},
+  emotionRefs: {
+    happy: {
+      refAudioPath: "gpt-sovits/ref/rotom_ko_happy.wav",
+      promptText: "자, 얘들아, 이번 포켓 문제는 바로 내가 낼 거다로토!",
+    },
+    curious: {
+      refAudioPath: "gpt-sovits/ref/rotom_ko_curious.wav",
+      promptText: "오늘 이야기에서 나랑 싸우는 상대는 누굴까로토?",
+    },
+    playful: {
+      refAudioPath: "gpt-sovits/ref/rotom_ko_playful.wav",
+      promptText: "지우, 키아웨, 나몰빼미, 피카츄. 정답은 마지막에 알려 줄게로토!",
+    },
+    alert: {
+      refAudioPath: "gpt-sovits/ref/rotom_ko_alert.wav",
+      promptText: "난 잘못한 거 없다로토! 두 번째 시즌 제6화, 인어 목걸이 사건에선",
+    },
+  },
 };
 
 export default function Home() {
@@ -659,7 +676,7 @@ export default function Home() {
   const voiceSynthLabel = !voiceEnabled
     ? "VOICE · MUTED"
     : voiceConfig.ttsEngine === "gpt-sovits"
-    ? "GPT-SOVITS · KO"
+    ? "ROTOM · SOVITS"
     : "GEMINI · TTS";
 
   return (

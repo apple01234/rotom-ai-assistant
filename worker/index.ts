@@ -55,18 +55,43 @@ function buildRotomSystemPrompt(style: PersonaStyle) {
 const ALLOWED_MOODS = new Set(["happy", "playful", "curious", "alert", "thinking", "proud", "idle"]);
 const EMOTION_KEYS: EmotionKey[] = ["happy", "playful", "curious", "alert"];
 
+const PINNED_ROTOM_REF = {
+  refAudioPath: "gpt-sovits/ref/rotom_ko_ref.wav",
+  promptText: "자, 얘들아, 이번 포켓 문제는 바로 내가 낼 거다로토! 오늘 이야기에서 나랑 싸우는 상대는 누굴까로토?",
+  previewUrl: "/rotom-ref-voice.wav",
+  sourceName: "audio_vocals_.wav (한국어 로토무 고정)",
+  emotionRefs: {
+    happy: {
+      refAudioPath: "gpt-sovits/ref/rotom_ko_happy.wav",
+      promptText: "자, 얘들아, 이번 포켓 문제는 바로 내가 낼 거다로토!",
+    },
+    curious: {
+      refAudioPath: "gpt-sovits/ref/rotom_ko_curious.wav",
+      promptText: "오늘 이야기에서 나랑 싸우는 상대는 누굴까로토?",
+    },
+    playful: {
+      refAudioPath: "gpt-sovits/ref/rotom_ko_playful.wav",
+      promptText: "지우, 키아웨, 나몰빼미, 피카츄. 정답은 마지막에 알려 줄게로토!",
+    },
+    alert: {
+      refAudioPath: "gpt-sovits/ref/rotom_ko_alert.wav",
+      promptText: "난 잘못한 거 없다로토! 두 번째 시즌 제6화, 인어 목걸이 사건에선",
+    },
+  } as Partial<Record<EmotionKey, EmotionRef>>,
+};
+
 function defaultVoiceConfig(env: Bindings): VoiceConfig {
   const envUrl = clean(env.GPT_SOVITS_URL, 300);
   return {
     personaStyle: "classic",
     sttEngine: "server",
-    ttsEngine: envUrl ? "gpt-sovits" : "gemini",
+    ttsEngine: "gpt-sovits",
     gptSovitsUrl: envUrl || "http://127.0.0.1:9880",
-    refAudioPath: clean(env.GPT_SOVITS_REF_AUDIO, 300) || "gpt-sovits/ref/rotom_ko_ref.wav",
-    promptText: clean(env.GPT_SOVITS_PROMPT_TEXT, 200) || "안녕하다로토! 네 컴퓨터에 이식된 로토무 시스템이다로토!",
-    speedFactor: 1.08,
+    refAudioPath: clean(env.GPT_SOVITS_REF_AUDIO, 300) || PINNED_ROTOM_REF.refAudioPath,
+    promptText: clean(env.GPT_SOVITS_PROMPT_TEXT, 200) || PINNED_ROTOM_REF.promptText,
+    speedFactor: 1.05,
     fallbackToGemini: true,
-    emotionRefs: {},
+    emotionRefs: { ...PINNED_ROTOM_REF.emotionRefs },
   };
 }
 
@@ -273,13 +298,24 @@ app.get("/rotom/status", async c => {
     personaStyle: cfg.personaStyle,
     sttEngine: cfg.sttEngine,
     ttsEngine: cfg.ttsEngine,
-    voiceSynth: cfg.ttsEngine === "gpt-sovits" ? "GPT-SOVITS · KO" : "GEMINI · TTS",
+    voiceSynth: cfg.ttsEngine === "gpt-sovits" ? "ROTOM · SOVITS" : "GEMINI · TTS",
+    pinnedVoice: {
+      name: PINNED_ROTOM_REF.sourceName,
+      previewUrl: PINNED_ROTOM_REF.previewUrl,
+      refAudioPath: cfg.refAudioPath,
+    },
   });
 });
 
 app.get("/rotom/voice-config", async c => {
   const config = await loadVoiceConfig(c.env);
-  return c.json({ config });
+  return c.json({
+    config,
+    pinnedVoice: {
+      name: PINNED_ROTOM_REF.sourceName,
+      previewUrl: PINNED_ROTOM_REF.previewUrl,
+    },
+  });
 });
 
 app.put("/rotom/voice-config", async c => {

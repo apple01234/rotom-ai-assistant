@@ -10,5 +10,5 @@
 - **저장 데이터**:
   - `rotom_messages` 표에 대화 기록과 표정 상태 저장.
   - `settings` 표의 `rotom_voice_config` 키에 STT/GPT-SoVITS 음성 설정 저장.
-- **로컬 GPT-SoVITS 학습 키트(`gpt-sovits/`)**: GPU PC에서 한국어 로토무 음성을 학습하고 `api_v2.py`를 연결하는 스크립트(`prepare_dataset.py`, `start_rotom_tts.py`, `README.md`) 포함.
+- **로컬 GPT-SoVITS 학습 키트(`gpt-sovits/`)**: 사용자가 첨부한 한국어 로토무 보컬(`audio_vocals_.wav`)을 32kHz 모노 참조 클립(`rotom_ko_ref.wav`, 감정별 4종)과 학습 데이터셋(`dataset/wavs/`, `rotom_ko.list`)으로 분리해 TTS 기본 고정 목소리로 등록함. `public/rotom-ref-voice.wav`로 화면에서 원본 미리듣기 가능.
 - **GitHub 저장소**: `https://github.com/apple01234/rotom-ai-assistant` (공개 저장소, 후속 기능은 PR로 관리).
