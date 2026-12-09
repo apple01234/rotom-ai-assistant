@@ -1325,6 +1325,7 @@ def run_selftest() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=APP_TITLE)
+    parser.add_argument("--auto", action="store_true", help="이전 자동 실행 바로가기 호환 옵션 (기본 자동 부팅)")
     parser.add_argument("--selftest", action="store_true", help="다운로드·BAZE AI·GPT-SoVITS 파이프라인 자체 검증")
     args = parser.parse_args()
     if args.selftest:
