@@ -1,22 +1,19 @@
 # ROTOM SYSTEM — 로토무 AI 데스크톱 비서 HUD
 
-포켓몬 로토무를 컴퓨터에 이식한 컨셉의 인터랙티브 AI 데스크톱 어시스턴트 HUD입니다.
-**STT(음성 인식) → ROTOM AI(한국어 로토무 대화) → TTS(GPT-SoVITS 한국어 로토무 / Gemini 음성 합성)** 전체 음성 파이프라인을 지원합니다.
+포켓몬 로토무를 컴퓨터에 이식한 컨셉의 인터랙티브 AI 데스크톱 비서입니다.
+웹 HUD와 **Windows 단독 실행 파일(`RotomLauncher.exe`)**을 모두 지원하며, **고정 한국어 로토무 음성(기본 + 감정 4종)**과 **BAZE AI(`gpt-6-luna` / `gpt-6.1-sol` / `claude-sonnet-5-5` + `stt-async-v6`)**를 연결해 동작합니다.
 
-## 주요 기능
-- **STT → AI → TTS 실시간 음성 파이프라인**:
-  - 마이크 녹음 또는 오디오 파일(`.wav`, `.mp3`, `.webm`)을 AI STT(`stt-async-v6`)로 인식하거나 브라우저 음성인식으로 즉시 입력합니다.
-  - 인식된 문장을 로토무 AI가 `~로토!` 말투로 스트리밍 답변합니다.
-  - 학습된 **GPT-SoVITS v2 한국어 로토무 서버**로 음성을 합성하며, 서버가 꺼져 있을 때는 기본 AI 음성(Gemini TTS)으로 자동 전환할 수 있습니다.
-  - 화면 중앙 하단에서 `STT → ROTOM AI → TTS` 단계별 진행 상태와 응답 시간(ms)을 실시간으로 확인할 수 있습니다.
-- **로토무 코어 & 방사형 오디오 비주얼라이저**: 대기·녹음·분석·발화 상태와 감정에 따라 표정과 76개 스펙트럼 바가 실시간으로 반응합니다.
-- **데스크톱 HUD 텔레메트리**: 시계, 시스템 진단(CPU/GPU/VRAM/온도/디스크), 네트워크, 음성 파형 오실로그래프 위젯을 제공합니다.
-- **로컬 한국어 로토무 GPT-SoVITS 학습·실행 키트**: `gpt-sovits/` 폴더에 데이터셋 변환(`prepare_dataset.py`), 서버 런처(`start_rotom_tts.py`), 상세 한국어 학습 가이드(`gpt-sovits/README.md`)가 포함되어 있습니다.
+## Windows EXE 바로 실행 (추천)
+- **최신 릴리즈 내려받기**: [GitHub Releases (`RotomLauncher.exe`)](https://github.com/apple01234/rotom-ai-assistant/releases/latest)
+- **GPT-SoVITS 자동 설치·부트 게이트**: 실행 시 PC에 GPT-SoVITS가 없으면 공식 Windows 통합 팩(약 6.3 GB)을 실시간 진행바와 이어받기(HTTP Range)로 자동 다운로드·압축 해제·기동하며, 준비가 100% 완료되면 메인 **ROTOM SYSTEM 사이버 HUD**가 열립니다.
+- **애니메이션 로토무 얼굴 & 사이버 HUD**: 눈 깜빡임·표정 전환(신남/집중/장난/긴급)·클릭 스파크 반응·52개 방사형 비주얼라이저·실시간 시계/메모리·대화 콘솔 내장.
+- **BAZE AI 연결**: 상단 **⚙ BAZE AI · 설정**에서 BAZE AI API 직접 연결 또는 배포된 BAZE 앱 주소 연결을 선택할 수 있습니다.
+- **고정 로토무 목소리 5종 내장**: `rotom_ko_ref.wav`와 감정별 4종 클립이 EXE 안에 기본 포함되어 있습니다.
 
-## 실행 방법
+## 웹 HUD 실행 방법
 ```bash
 npm install
 npm run dev
 ```
 
-한국어 로토무 목소리를 GPT-SoVITS로 직접 학습하고 연결하는 방법은 [gpt-sovits/README.md](gpt-sovits/README.md)를 참고해 주세요.
+한국어 로토무 목소리 데이터셋(`gpt-sovits/dataset/`)과 GPT-SoVITS 학습·연동 상세 안내는 [gpt-sovits/README.md](gpt-sovits/README.md)를 참고해 주세요.
