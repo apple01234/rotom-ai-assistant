@@ -631,13 +631,15 @@ app.post("/rotom/tts", async c => {
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const text = clean(body.text, 500);
   const mood = clean(body.mood, 20) || "idle";
+  const forceGemini = body.forceGemini === true;
   if (!text) return bad(c, "읽을 내용이 비어 있어요");
 
   const cfg = await loadVoiceConfig(c.env);
-  let usedFallback = false;
+  let usedFallback = forceGemini;
 
   // 1. Primary custom Korean Rotom voice via GPT-SoVITS v2 API (emotion-aware reference audio)
-  if (cfg.ttsEngine === "gpt-sovits" && isValidHttpUrl(cfg.gptSovitsUrl)) {
+  //    (브라우저가 이미 로컬 127.0.0.1 GPT-SoVITS를 시도하고 실패해 forceGemini=true로 넘어온 경우 바로 Gemini로 전환)
+  if (!forceGemini && cfg.ttsEngine === "gpt-sovits" && isValidHttpUrl(cfg.gptSovitsUrl)) {
     try {
       const { res: sovitsRes, matchedMood } = await callGptSovits(cfg, text, mood, 15000);
       if (sovitsRes.ok) {

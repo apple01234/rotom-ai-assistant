@@ -608,12 +608,347 @@ def play_wav_file(wav_path: Path) -> None:
     if IS_WINDOWS:
         import winsound
 
+        try:
+            winsound.PlaySound(None, 0)
+        except Exception:
+            pass
         winsound.PlaySound(str(wav_path), winsound.SND_FILENAME | winsound.SND_ASYNC)
         return
     for cmd in (["aplay", str(wav_path)], ["paplay", str(wav_path)], ["afplay", str(wav_path)]):
         if shutil.which(cmd[0]):
             subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return
+
+
+def build_sovits_env(sovits_dir: Path) -> dict[str, str]:
+    """GPT-SoVITS 프로세스가 한글 Windows(cp949) 및 내장 ffmpeg 환경에서 안정적으로 동작하도록 환경 변수를 구성."""
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+
+    extra_paths = [
+        str(sovits_dir),
+        str(sovits_dir / "runtime"),
+        str(sovits_dir / "runtime" / "Scripts"),
+        str(sovits_dir / "runtime" / "Library" / "bin"),
+        str(sovits_dir / "ffmpeg"),
+    ]
+    existing_path = env.get("PATH", "")
+    prefix = os.pathsep.join(p for p in extra_paths if Path(p).exists())
+    if prefix:
+        env["PATH"] = f"{prefix}{os.pathsep}{existing_path}" if existing_path else prefix
+
+    py_paths = [str(sovits_dir), str(sovits_dir / "GPT_SoVITS")]
+    if env.get("PYTHONPATH"):
+        py_paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    return env
+
+
+def stage_refs_into_sovits(sovits_dir: Path, cfg: dict) -> dict[str, str]:
+    """한글 Windows 사용자명 경로 오류를 막기 위해 참조 음성을 GPT-SoVITS 내부 ASCII 경로(rotom_ref/)에 동기화."""
+    staged: dict[str, str] = {}
+    if not sovits_dir.exists():
+        return staged
+    dest_dir = sovits_dir / "rotom_ref"
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return staged
+
+    sources: list[Path] = []
+    if cfg.get("ref_audio_path"):
+        sources.append(Path(cfg["ref_audio_path"]))
+    for entry in (cfg.get("emotion_refs") or {}).values():
+        if isinstance(entry, dict) and entry.get("ref_audio_path"):
+            sources.append(Path(entry["ref_audio_path"]))
+
+    for src in sources:
+        if not src.exists():
+            continue
+        dst = dest_dir / src.name
+        try:
+            if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                shutil.copy2(src, dst)
+            staged[src.name] = f"rotom_ref/{src.name}"
+        except OSError:
+            continue
+    return staged
+
+
+def probe_sovits_device(py_bin: str, sovits_dir: Path, env: dict[str, str]) -> tuple[str, bool, str]:
+    """GPT-SoVITS의 Python 런타임에서 CUDA 지원 여부와 안전한 FP16(is_half) 사용 가능 여부를 검사."""
+    code = (
+        "import json, torch\n"
+        "has_cuda = bool(torch.cuda.is_available())\n"
+        "name = torch.cuda.get_device_name(0) if has_cuda else 'CPU'\n"
+        "cap = torch.cuda.get_device_capability(0) if has_cuda else (0, 0)\n"
+        "bad_fp16 = any(k in name.upper() for k in ('1650', '1660', '1630', 'P40', 'P10', '1060', '1070', '1080', '1050'))\n"
+        "is_half = bool(has_cuda and cap[0] >= 7 and not bad_fp16)\n"
+        "print(json.dumps({'device': 'cuda' if has_cuda else 'cpu', 'is_half': is_half, 'name': name}))\n"
+    )
+    creationflags = 0x08000000 if IS_WINDOWS else 0
+    try:
+        proc = subprocess.run(
+            [py_bin, "-c", code],
+            cwd=str(sovits_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+            creationflags=creationflags,
+            check=False,
+        )
+        for line in reversed((proc.stdout or "").splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                info = json.loads(line)
+                return (
+                    str(info.get("device", "cpu")),
+                    bool(info.get("is_half", False)),
+                    str(info.get("name", "CPU")),
+                )
+    except Exception:
+        pass
+    return "cpu", False, "CPU"
+
+
+def prepare_rotom_tts_config(
+    sovits_dir: Path,
+    py_bin: str,
+    env: dict[str, str],
+    log_fn: Callable[[str], None],
+) -> tuple[str | None, str, bool]:
+    """현재 PC의 GPU/CPU와 설치된 사전학습 가중치에 맞는 전용 tts_infer.yaml을 자동 생성."""
+    device, is_half, gpu_name = probe_sovits_device(py_bin, sovits_dir, env)
+    log_fn(f"하드웨어 감지: {gpu_name} → device={device}, is_half={is_half}")
+
+    pm = sovits_dir / "GPT_SoVITS" / "pretrained_models"
+    bert_rel = "GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large"
+    hubert_rel = "GPT_SoVITS/pretrained_models/chinese-hubert-base"
+
+    # 한국어(ko) 지원 및 안정성 우선순위: v2 → v2ProPlus → v2Pro → v3 → v4 → v1
+    candidates = [
+        (
+            "v2",
+            "GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt",
+            "GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s2G2333k.pth",
+        ),
+        (
+            "v2ProPlus",
+            "GPT_SoVITS/pretrained_models/s1v3.ckpt",
+            "GPT_SoVITS/pretrained_models/v2Pro/s2Gv2ProPlus.pth",
+        ),
+        (
+            "v2Pro",
+            "GPT_SoVITS/pretrained_models/s1v3.ckpt",
+            "GPT_SoVITS/pretrained_models/v2Pro/s2Gv2Pro.pth",
+        ),
+        (
+            "v3",
+            "GPT_SoVITS/pretrained_models/s1v3.ckpt",
+            "GPT_SoVITS/pretrained_models/s2Gv3.pth",
+        ),
+        (
+            "v4",
+            "GPT_SoVITS/pretrained_models/s1v3.ckpt",
+            "GPT_SoVITS/pretrained_models/gsv-v4-pretrained/s2Gv4.pth",
+        ),
+        (
+            "v1",
+            "GPT_SoVITS/pretrained_models/s1bert25hz-2kh-longer-epoch=68e-step=50232.ckpt",
+            "GPT_SoVITS/pretrained_models/s2G488k.pth",
+        ),
+    ]
+
+    chosen_ver = ""
+    chosen_t2s = ""
+    chosen_vits = ""
+    for ver, t2s_rel, vits_rel in candidates:
+        if (sovits_dir / t2s_rel).exists() and (sovits_dir / vits_rel).exists():
+            chosen_ver, chosen_t2s, chosen_vits = ver, t2s_rel, vits_rel
+            break
+
+    # 기본 경로에 없더라도 pretrained_models 안에서 .ckpt / s2G*.pth 탐색
+    if not chosen_ver and pm.exists():
+        ckpts = sorted(pm.rglob("s1*.ckpt"))
+        pths = sorted(pm.rglob("s2G*.pth"))
+        if ckpts and pths:
+            chosen_t2s = ckpts[0].relative_to(sovits_dir).as_posix()
+            chosen_vits = pths[0].relative_to(sovits_dir).as_posix()
+            chosen_ver = "v3" if "v3" in chosen_vits.lower() else "v2"
+
+    if not chosen_ver:
+        log_fn("[안내] 사전학습 가중치 자동 매핑 생략 → GPT-SoVITS 기본 tts_infer.yaml 사용")
+        return None, device, is_half
+
+    cfg_dir = sovits_dir / "GPT_SoVITS" / "configs"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    out_yaml = cfg_dir / "rotom_tts_infer.yaml"
+    half_str = "true" if is_half else "false"
+    yaml_text = (
+        f"custom:\n"
+        f"  bert_base_path: {bert_rel}\n"
+        f"  cnhuhbert_base_path: {hubert_rel}\n"
+        f"  device: {device}\n"
+        f"  is_half: {half_str}\n"
+        f"  t2s_weights_path: {chosen_t2s}\n"
+        f"  version: {chosen_ver}\n"
+        f"  vits_weights_path: {chosen_vits}\n"
+        f"{chosen_ver}:\n"
+        f"  bert_base_path: {bert_rel}\n"
+        f"  cnhuhbert_base_path: {hubert_rel}\n"
+        f"  device: {device}\n"
+        f"  is_half: {half_str}\n"
+        f"  t2s_weights_path: {chosen_t2s}\n"
+        f"  version: {chosen_ver}\n"
+        f"  vits_weights_path: {chosen_vits}\n"
+    )
+    out_yaml.write_text(yaml_text, encoding="utf-8")
+    rel_cfg = "GPT_SoVITS/configs/rotom_tts_infer.yaml"
+    log_fn(f"ROTOM 전용 설정 준비 완료: version={chosen_ver}, device={device}, is_half={is_half}")
+    return rel_cfg, device, is_half
+
+
+class SovitsCorsProxy:
+    """로컬 GPT-SoVITS 앞에 CORS + 참조음성 경로 매핑 브리지를 띄워 웹 앱(rotomoo.baze.cloud)에서도 바로 연결되게 함."""
+
+    def __init__(
+        self,
+        listen_host: str,
+        listen_port: int,
+        upstream_url: str,
+        staged_refs: dict[str, str],
+        device_label: str = "auto",
+    ) -> None:
+        self.listen_host = listen_host
+        self.listen_port = listen_port
+        self.upstream_url = upstream_url.rstrip("/")
+        self.staged_refs = dict(staged_refs)
+        self.device_label = device_label
+        self._server = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        import http.server
+
+        proxy = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                pass
+
+            def _send_cors_headers(self) -> None:
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "*")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+
+            def do_OPTIONS(self) -> None:
+                self.send_response(204)
+                self._send_cors_headers()
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                if self.path.split("?", 1)[0] == "/health":
+                    payload = json.dumps(
+                        {
+                            "ok": True,
+                            "engine": "gpt-sovits",
+                            "device": proxy.device_label,
+                            "upstream": proxy.upstream_url,
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self._forward("GET", None)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                if self.path.split("?", 1)[0] == "/tts" and raw:
+                    try:
+                        body = json.loads(raw.decode("utf-8"))
+                        ref = str(body.get("ref_audio_path") or "")
+                        ref_name = Path(ref.replace("\\", "/")).name
+                        if ref_name and ref_name in proxy.staged_refs:
+                            body["ref_audio_path"] = proxy.staged_refs[ref_name]
+                        elif "rotom_ko_ref.wav" in proxy.staged_refs and (not ref or not Path(ref).exists()):
+                            body["ref_audio_path"] = proxy.staged_refs["rotom_ko_ref.wav"]
+                        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                    except Exception:
+                        pass
+                self._forward("POST", raw)
+
+            def _forward(self, method: str, body: bytes | None, allow_speed_retry: bool = True) -> None:
+                target = f"{proxy.upstream_url}{self.path}"
+                headers = {"User-Agent": HTTP_USER_AGENT}
+                if body is not None:
+                    headers["Content-Type"] = self.headers.get("Content-Type") or "application/json; charset=utf-8"
+                req = urllib.request.Request(target, data=body, method=method, headers=headers)
+                try:
+                    with urllib.request.urlopen(req, timeout=180.0) as resp:
+                        data = resp.read()
+                        self.send_response(resp.status)
+                        self._send_cors_headers()
+                        ct = resp.headers.get("Content-Type")
+                        if ct:
+                            self.send_header("Content-Type", ct)
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                except urllib.error.HTTPError as e:
+                    err_bytes = e.read()
+                    if allow_speed_retry and method == "POST" and self.path.split("?", 1)[0] == "/tts" and body:
+                        low = err_bytes.decode("utf-8", errors="replace").lower()
+                        if "ffmpeg" in low or "winerror 2" in low or "atempo" in low:
+                            try:
+                                parsed = json.loads(body.decode("utf-8"))
+                                if float(parsed.get("speed_factor", 1.0)) != 1.0:
+                                    parsed["speed_factor"] = 1.0
+                                    retry_raw = json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+                                    self._forward("POST", retry_raw, allow_speed_retry=False)
+                                    return
+                            except Exception:
+                                pass
+                    self.send_response(e.code)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", e.headers.get("Content-Type") or "application/json")
+                    self.send_header("Content-Length", str(len(err_bytes)))
+                    self.end_headers()
+                    self.wfile.write(err_bytes)
+                except Exception as e:
+                    err = json.dumps({"message": f"GPT-SoVITS 연결 실패: {e}"}, ensure_ascii=False).encode("utf-8")
+                    self.send_response(502)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+
+        class ReusableThreadingServer(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+
+        self._server = ReusableThreadingServer((self.listen_host, self.listen_port), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._server is not None:
+            try:
+                self._server.shutdown()
+                self._server.server_close()
+            except Exception:
+                pass
+            self._server = None
 
 
 def get_system_memory_percent() -> int:
@@ -752,6 +1087,10 @@ class RotomServiceController:
     def __init__(self, log_fn: Callable[[str], None]):
         self.log = log_fn
         self.sovits_proc: subprocess.Popen | None = None
+        self.cors_proxy: SovitsCorsProxy | None = None
+        self.staged_refs: dict[str, str] = {}
+        self.recent_sovits_lines: list[str] = []
+        self.last_sovits_error: str = ""
         self.chat_history: list[dict[str, str]] = []
 
     def _pipe_logs(self, prefix: str, proc: subprocess.Popen) -> None:
@@ -760,7 +1099,33 @@ class RotomServiceController:
         for raw in proc.stdout:
             line = raw.rstrip()
             if line:
+                self.recent_sovits_lines.append(line)
+                if len(self.recent_sovits_lines) > 80:
+                    del self.recent_sovits_lines[:-80]
                 self.log(f"[{prefix}] {line}")
+
+    def _summarize_boot_failure(self) -> str:
+        for line in reversed(self.recent_sovits_lines):
+            low = line.lower()
+            if any(k in low for k in ("error:", "exception", "filenotfound", "modulenotfound", "cuda", "out of memory", "invalid")):
+                return line[:180]
+        if self.recent_sovits_lines:
+            return self.recent_sovits_lines[-1][:180]
+        return "GPT-SoVITS 프로세스가 예기치 않게 종료됐어요."
+
+    def _describe_boot_stage(self, elapsed: int) -> str:
+        tail = " ".join(self.recent_sovits_lines[-6:]).lower()
+        if "uvicorn" in tail or "application startup" in tail:
+            return f"GPT-SoVITS API 서버 시작 중... ({elapsed}초)"
+        if "cnhubert" in tail or "hubert" in tail:
+            return f"CNHuBERT 음성 특징 모델 로딩 중... ({elapsed}초)"
+        if "bert" in tail or "roberta" in tail:
+            return f"BERT 텍스트 모델 로딩 중... ({elapsed}초)"
+        if "vits" in tail or "bigvgan" in tail or "vocoder" in tail:
+            return f"SoVITS 음성 합성 모델 로딩 중... ({elapsed}초)"
+        if "text2semantic" in tail or "t2s" in tail:
+            return f"GPT(Text2Semantic) 모델 로딩 중... ({elapsed}초)"
+        return f"GPT-SoVITS 음성 엔진 부팅 중... ({elapsed}초)"
 
     def start_sovits(
         self,
@@ -771,50 +1136,96 @@ class RotomServiceController:
         host = cfg.get("host", DEFAULT_HOST)
         port = int(cfg.get("port", DEFAULT_PORT))
         base_url = f"http://{host}:{port}"
+        self.last_sovits_error = ""
+        self.recent_sovits_lines.clear()
+
+        sovits_dir_str = (cfg.get("gpt_sovits_dir") or "").strip()
+        sovits_dir = Path(sovits_dir_str).expanduser() if sovits_dir_str else None
+        if sovits_dir and sovits_dir.exists():
+            self.staged_refs = stage_refs_into_sovits(sovits_dir, cfg)
 
         if is_http_alive(base_url):
             self.log(f"GPT-SoVITS 서버가 이미 켜져 있어요 ({base_url}).")
             if progress_cb:
                 progress_cb(94.0, "이미 실행 중인 GPT-SoVITS에 연결 중...")
         else:
-            sovits_dir = Path(cfg.get("gpt_sovits_dir", "")).expanduser()
-            api_script = sovits_dir / "api_v2.py"
-            if not cfg.get("gpt_sovits_dir") or not api_script.exists():
-                self.log("[오류] GPT-SoVITS(api_v2.py)를 찾지 못했어요.")
+            api_script = (sovits_dir / "api_v2.py") if sovits_dir else None
+            if not sovits_dir or not api_script or not api_script.exists():
+                self.last_sovits_error = "GPT-SoVITS 폴더에서 api_v2.py를 찾지 못했어요."
+                self.log(f"[오류] {self.last_sovits_error}")
                 return False
 
             py_bin = cfg.get("python_bin") or detect_sovits_python(str(sovits_dir))
-            cmd = [py_bin, str(api_script), "-a", host, "-p", str(port)]
+            if not Path(py_bin).exists() and not shutil.which(py_bin):
+                py_bin = detect_sovits_python(str(sovits_dir))
+
+            env = build_sovits_env(sovits_dir)
+            if progress_cb:
+                progress_cb(90.5, "PC GPU/CPU 환경 및 GPT-SoVITS 모델 확인 중...")
+            rotom_cfg_rel, device_label, _is_half = prepare_rotom_tts_config(sovits_dir, py_bin, env, self.log)
+
+            # 내부 포트(port+1)에 api_v2.py를 띄우고, 외부 포트(9880)에 CORS+경로 매핑 브리지를 연결
+            internal_port = port + 1 if port < 65000 else port - 1
+            while is_http_alive(f"http://{host}:{internal_port}") and internal_port < port + 15:
+                internal_port += 1
+            internal_url = f"http://{host}:{internal_port}"
+
+            cmd = [py_bin, str(api_script), "-a", host, "-p", str(internal_port)]
+            if rotom_cfg_rel:
+                cmd.extend(["-c", rotom_cfg_rel])
+
             self.log(f"GPT-SoVITS 엔진 기동: {' '.join(cmd)}")
             creationflags = 0x08000000 if IS_WINDOWS else 0
-            self.sovits_proc = subprocess.Popen(
-                cmd,
-                cwd=str(sovits_dir),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creationflags,
-            )
+            try:
+                self.sovits_proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(sovits_dir),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=creationflags,
+                )
+            except Exception as exc:
+                self.last_sovits_error = f"Python 실행 실패 ({py_bin}): {exc}"
+                self.log(f"[오류] {self.last_sovits_error}")
+                return False
+
             threading.Thread(target=self._pipe_logs, args=("SoVITS", self.sovits_proc), daemon=True).start()
 
-            for i in range(120):
+            max_wait = 240
+            for i in range(max_wait):
                 if cancel_event and cancel_event.is_set():
                     self.stop_all()
                     return False
                 if self.sovits_proc.poll() is not None:
-                    self.log("[오류] GPT-SoVITS가 부팅 중 종료됐어요.")
+                    time.sleep(0.25)
+                    self.last_sovits_error = self._summarize_boot_failure()
+                    self.log(f"[오류] GPT-SoVITS 부팅 중단: {self.last_sovits_error}")
                     return False
-                if is_http_alive(base_url):
+                if is_http_alive(internal_url):
                     break
                 if progress_cb:
-                    pct = min(96.0, 90.0 + (i / 120.0) * 6.0)
-                    progress_cb(pct, f"GPT-SoVITS 음성 엔진 부팅 중... ({i + 1}초)")
+                    pct = min(96.5, 91.0 + (i / float(max_wait)) * 5.5)
+                    progress_cb(pct, self._describe_boot_stage(i + 1))
                 time.sleep(1.0)
             else:
-                self.log("[오류] 120초 안에 GPT-SoVITS 응답이 오지 않았어요.")
+                self.last_sovits_error = f"{max_wait}초 안에 GPT-SoVITS 응답이 오지 않았어요. [엔진 로그]를 확인해 주세요."
+                self.log(f"[오류] {self.last_sovits_error}")
+                self.stop_all()
                 return False
+
+            # CORS + 웹 앱 경로 매핑 브리지를 9880 포트에 바인딩
+            try:
+                self.cors_proxy = SovitsCorsProxy(host, port, internal_url, self.staged_refs, device_label=device_label)
+                self.cors_proxy.start()
+                self.log(f"ROTOM 로컬 CORS 브리지 활성화: {base_url} → {internal_url}")
+            except Exception as exc:
+                self.log(f"[참고] CORS 브리지 생략 ({exc}) — 내부 포트({internal_port}) 직접 사용")
+                cfg["port"] = internal_port
+                base_url = internal_url
 
         if progress_cb:
             progress_cb(98.0, "고정 로토무 목소리 모델 연결 중...")
@@ -824,14 +1235,14 @@ class RotomServiceController:
         if gpt_w:
             try:
                 q = urllib.parse.urlencode({"weights_path": gpt_w})
-                http_get(f"{base_url}/set_gpt_weights?{q}", timeout=30.0)
+                http_get(f"{base_url}/set_gpt_weights?{q}", timeout=60.0)
                 self.log(f"GPT 로토무 가중치 로드 완료: {gpt_w}")
             except Exception as exc:
                 self.log(f"[참고] GPT 가중치 생략 (기본 모델 + 고정 참조 음성 사용): {exc}")
         if sovits_w:
             try:
                 q = urllib.parse.urlencode({"weights_path": sovits_w})
-                http_get(f"{base_url}/set_sovits_weights?{q}", timeout=30.0)
+                http_get(f"{base_url}/set_sovits_weights?{q}", timeout=60.0)
                 self.log(f"SoVITS 로토무 가중치 로드 완료: {sovits_w}")
             except Exception as exc:
                 self.log(f"[참고] SoVITS 가중치 생략 (기본 모델 + 고정 참조 음성 사용): {exc}")
@@ -997,6 +1408,12 @@ class RotomServiceController:
         self.chat_history = self.chat_history[-20:]
         return mood, reply_text
 
+    def _resolve_ref_for_sovits(self, raw_path: str) -> str:
+        name = Path(raw_path.replace("\\", "/")).name
+        if name and name in self.staged_refs:
+            return self.staged_refs[name]
+        return raw_path
+
     def synthesize(self, cfg: dict, text: str, emotion: str = "default") -> Path:
         host = cfg.get("host", DEFAULT_HOST)
         port = int(cfg.get("port", DEFAULT_PORT))
@@ -1011,29 +1428,69 @@ class RotomServiceController:
                 ref_path = er["ref_audio_path"]
                 prompt_text = er.get("prompt_text") or prompt_text
 
-        payload = {
-            "text": text.strip(),
-            "text_lang": cfg.get("text_lang", "ko"),
-            "ref_audio_path": ref_path,
-            "prompt_lang": cfg.get("prompt_lang", "ko"),
-            "prompt_text": prompt_text,
-            "text_split_method": "cut5",
-            "batch_size": 1,
-            "media_type": "wav",
-            "streaming_mode": False,
-            "speed_factor": float(cfg.get("speed_factor", 1.05)),
-        }
-        status, wav_bytes = http_post_json(f"{base_url}/tts", payload, timeout=60.0)
+        resolved_ref = self._resolve_ref_for_sovits(ref_path)
+        speed = float(cfg.get("speed_factor", 1.05))
+
+        def _request_tts(spd: float) -> tuple[int, bytes]:
+            payload = {
+                "text": text.strip(),
+                "text_lang": cfg.get("text_lang", "ko"),
+                "ref_audio_path": resolved_ref,
+                "prompt_lang": cfg.get("prompt_lang", "ko"),
+                "prompt_text": prompt_text,
+                "text_split_method": "cut5",
+                "batch_size": 1,
+                "media_type": "wav",
+                "streaming_mode": False,
+                "speed_factor": spd,
+            }
+            return http_post_json(f"{base_url}/tts", payload, timeout=180.0)
+
+        try:
+            status, wav_bytes = _request_tts(speed)
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                err_obj = json.loads(e.read().decode("utf-8", errors="replace"))
+                if isinstance(err_obj, dict):
+                    detail = str(err_obj.get("Exception") or err_obj.get("message") or "")
+            except Exception:
+                pass
+            # ffmpeg 경로 문제로 speed_factor != 1.0 실패 시 1.0으로 자동 재시도
+            if speed != 1.0 and ("ffmpeg" in detail.lower() or "winerror 2" in detail.lower() or "atempo" in detail.lower()):
+                self.log("[참고] 배속 변환(ffmpeg) 오류 감지 → 기본 속도(1.0)로 자동 재시도합니다.")
+                status, wav_bytes = _request_tts(1.0)
+            else:
+                msg = f"GPT-SoVITS 합성 오류 (HTTP {e.code})"
+                if detail:
+                    msg = f"{msg}: {detail[:180]}"
+                raise RuntimeError(msg) from e
+        except Exception as e:
+            raise RuntimeError(f"GPT-SoVITS 서버({base_url})에 연결하지 못했어요: {e}") from e
+
         if status != 200 or len(wav_bytes) < 100:
             raise RuntimeError(f"GPT-SoVITS 음성 합성 오류 (HTTP {status})")
 
         out_dir = get_app_data_dir() / "outputs"
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / "rotom_latest.wav"
+        out_path = out_dir / f"rotom_tts_{int(time.time() * 1000)}.wav"
         out_path.write_bytes(wav_bytes)
+        # 이전 임시 재생 파일 정리 (최근 5개 유지)
+        try:
+            old_wavs = sorted(out_dir.glob("rotom_tts_*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for stale in old_wavs[5:]:
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
         return out_path
 
     def stop_all(self) -> None:
+        if self.cors_proxy:
+            self.cors_proxy.stop()
+            self.cors_proxy = None
         if self.sovits_proc:
             self.log("GPT-SoVITS 엔진을 안전하게 종료하는 중...")
             terminate_process_tree(self.sovits_proc)

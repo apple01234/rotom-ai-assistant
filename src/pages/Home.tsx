@@ -6,6 +6,7 @@ import RotomCore, { type RotomMood, type RotomStatus } from "../components/Rotom
 import TelemetryPanel, { type TelemetrySnapshot } from "../components/TelemetryPanel";
 import VoiceConfigModal, { type VoiceConfig } from "../components/VoiceConfigModal";
 import VoicePipelineBar, { type PipelineMetrics, type PipelineStage } from "../components/VoicePipelineBar";
+import { callLocalGptSovits, isLocalSovitsUrl } from "../lib/localSovits";
 
 type SpeechRecCtor = new () => {
   lang: string;
@@ -258,24 +259,51 @@ export default function Home() {
       setPipelineStage("tts");
       const ttsStart = performance.now();
       try {
-        const res = await fetch("/api/rotom/tts", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ text: text.slice(0, 450), mood: replyMood }),
-        });
-        if (!res.ok) {
-          speakBrowserFallback(text);
-          return;
+        let blob: Blob | null = null;
+        let usedEngine: PipelineMetrics["ttsUsed"] =
+          voiceConfig.ttsEngine === "gpt-sovits" ? "gpt-sovits" : "gemini";
+        let localSovitsFailed = false;
+
+        // 내 PC 로컬 GPT-SoVITS(127.0.0.1 / localhost)는 브라우저에서 직접 연결 (클라우드에서 127.0.0.1 접근 불가 해결)
+        if (voiceConfig.ttsEngine === "gpt-sovits" && isLocalSovitsUrl(voiceConfig.gptSovitsUrl)) {
+          try {
+            blob = await callLocalGptSovits(voiceConfig, text, replyMood, 25000);
+            usedEngine = "gpt-sovits";
+          } catch {
+            localSovitsFailed = true;
+            if (!voiceConfig.fallbackToGemini) {
+              speakBrowserFallback(text);
+              return;
+            }
+          }
         }
-        const usedHeader = res.headers.get("x-rotom-tts-engine") as PipelineMetrics["ttsUsed"] | null;
+
+        if (!blob) {
+          const res = await fetch("/api/rotom/tts", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              text: text.slice(0, 450),
+              mood: replyMood,
+              forceGemini: localSovitsFailed,
+            }),
+          });
+          if (!res.ok) {
+            speakBrowserFallback(text);
+            return;
+          }
+          const usedHeader = res.headers.get("x-rotom-tts-engine") as PipelineMetrics["ttsUsed"] | null;
+          usedEngine = usedHeader || (localSovitsFailed ? "gemini-fallback" : usedEngine);
+          blob = await res.blob();
+        }
+
         const ttsElapsed = Math.round(performance.now() - ttsStart);
         setPipelineMetrics(prev => ({
           ...prev,
           ttsMs: ttsElapsed,
-          ttsUsed: usedHeader || (voiceConfig.ttsEngine === "gpt-sovits" ? "gpt-sovits" : "gemini"),
+          ttsUsed: usedEngine,
         }));
 
-        const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
         audioRef.current = audio;

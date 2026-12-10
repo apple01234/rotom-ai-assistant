@@ -71,6 +71,49 @@ def run_gui() -> int:
     controller = core.RotomServiceController(emit_log)
     recorder = core.WindowsMicRecorder()
 
+    def open_log_dialog() -> None:
+        dlg = tk.Toplevel(root)
+        dlg.title("GPT-SoVITS 엔진 로그")
+        dlg.geometry("760x440")
+        dlg.configure(bg="#060d19")
+        dlg.transient(root)
+
+        txt = scrolledtext.ScrolledText(
+            dlg,
+            bg="#050b16",
+            fg="#bae6fd",
+            relief="flat",
+            font=(font_mono, 9),
+            wrap="word",
+            padx=10,
+            pady=8,
+        )
+        txt.pack(fill="both", expand=True, padx=10, pady=10)
+        if log_buffer:
+            txt.insert("end", "\n".join(log_buffer) + "\n")
+            txt.see("end")
+        txt.configure(state="disabled")
+
+        def on_new_line(line: str) -> None:
+            def _append() -> None:
+                if not dlg.winfo_exists():
+                    return
+                txt.configure(state="normal")
+                txt.insert("end", line + "\n")
+                txt.see("end")
+                txt.configure(state="disabled")
+
+            root.after(0, _append)
+
+        log_listener.clear()
+        log_listener.append(on_new_line)
+
+        def on_close_log() -> None:
+            log_listener.clear()
+            dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", on_close_log)
+
     # =========================================================================
     # STAGE 1: MANDATORY GPT-SoVITS DOWNLOAD / INSTALL / BOOT GATE
     # =========================================================================
@@ -222,6 +265,20 @@ def run_gui() -> int:
             cursor="hand2",
         ).pack(side="left", padx=6)
 
+        tk.Button(
+            btn_row,
+            text="📋 엔진 로그",
+            command=open_log_dialog,
+            bg="#0f1f33",
+            fg="#94a3b8",
+            activebackground="#1e3a5f",
+            relief="flat",
+            font=(font_kr, 9),
+            padx=10,
+            pady=6,
+            cursor="hand2",
+        ).pack(side="left", padx=6)
+
         tk.Label(
             gate,
             text="※ GPT-SoVITS(약 6.3GB)가 모두 다운로드·설치되고 엔진이 켜져야 ROTOM SYSTEM이 실행돼요.\n중간에 꺼져도 다음 실행 때 이어서 내려받아요.",
@@ -322,7 +379,9 @@ def run_gui() -> int:
                         cancel_event=cancel_event,
                     )
                     if not ok:
-                        raise RuntimeError("GPT-SoVITS 음성 엔진이 정상적으로 켜지지 않았어요.")
+                        raise RuntimeError(
+                            controller.last_sovits_error or "GPT-SoVITS 음성 엔진이 정상적으로 켜지지 않았어요."
+                        )
 
                     update_progress(100.0, "ROTOM SYSTEM ONLINE!", "로토무가 깨어났다로토! 메인 HUD를 열게요.")
                     root.after(0, lambda: boot_face.set_mood("happy"))
@@ -422,6 +481,20 @@ def run_gui() -> int:
             relief="flat",
             font=(font_kr, 9),
             padx=10,
+            pady=4,
+            cursor="hand2",
+        ).pack(side="right", padx=4)
+
+        tk.Button(
+            top_actions,
+            text="📋 엔진 로그",
+            command=open_log_dialog,
+            bg="#0f1f33",
+            fg="#94a3b8",
+            activebackground="#1e3a5f",
+            relief="flat",
+            font=(font_kr, 9),
+            padx=9,
             pady=4,
             cursor="hand2",
         ).pack(side="right", padx=4)
@@ -1264,7 +1337,15 @@ def run_selftest() -> int:
                 self.wfile.write(sse.encode("utf-8"))
                 return
             if self.path == "/tts":
-                captured["tts_ref"] = json.loads(raw.decode("utf-8")).get("ref_audio_path")
+                req_json = json.loads(raw.decode("utf-8"))
+                captured["tts_ref"] = req_json.get("ref_audio_path")
+                if req_json.get("text") == "ffmpeg_fallback_test" and float(req_json.get("speed_factor", 1.0)) != 1.0:
+                    err = json.dumps({"message": "tts failed", "Exception": "[WinError 2] ffmpeg not found"}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/wav")
                 self.send_header("Content-Length", str(len(sample_wav)))
@@ -1327,6 +1408,45 @@ def run_selftest() -> int:
                 m2, r2 = ctrl.ask_rotom_baze(cfg, "안녕")
                 assert m2 == "happy" and "BAZE 앱 모드" in r2
 
+                # 4. Test ffmpeg speed_factor=1.0 auto fallback
+                wav_fb = ctrl.synthesize({**cfg, "speed_factor": 1.05}, "ffmpeg_fallback_test", "curious")
+                assert wav_fb.exists()
+
+                # 5. Test SovitsCorsProxy (CORS headers + web relative path -> staged ASCII path)
+                import socket
+                import urllib.request
+
+                fake_sovits = Path(tmp) / "fake_sovits"
+                (fake_sovits / "GPT_SoVITS" / "pretrained_models" / "gsv-v2final-pretrained").mkdir(parents=True)
+                (fake_sovits / "GPT_SoVITS" / "pretrained_models" / "gsv-v2final-pretrained" / "s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt").write_bytes(b"ckpt")
+                (fake_sovits / "GPT_SoVITS" / "pretrained_models" / "gsv-v2final-pretrained" / "s2G2333k.pth").write_bytes(b"pth")
+                staged = core.stage_refs_into_sovits(fake_sovits, cfg)
+                assert staged.get("rotom_ko_ref.wav") == "rotom_ref/rotom_ko_ref.wav"
+                cfg_rel, _dev, _half = core.prepare_rotom_tts_config(fake_sovits, sys.executable, core.build_sovits_env(fake_sovits), lambda _m: None)
+                assert cfg_rel == "GPT_SoVITS/configs/rotom_tts_infer.yaml"
+                assert (fake_sovits / cfg_rel).exists()
+
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", 0))
+                    proxy_port = s.getsockname()[1]
+                proxy = core.SovitsCorsProxy("127.0.0.1", proxy_port, f"http://127.0.0.1:{port}", staged, device_label="cpu")
+                proxy.start()
+                try:
+                    req = urllib.request.Request(f"http://127.0.0.1:{proxy_port}/health", method="GET")
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        assert resp.headers.get("Access-Control-Allow-Origin") == "*"
+                        assert resp.headers.get("Access-Control-Allow-Private-Network") == "true"
+                        assert json.loads(resp.read().decode("utf-8")).get("ok") is True
+                    p_status, p_wav = core.http_post_json(
+                        f"http://127.0.0.1:{proxy_port}/tts",
+                        {"text": "안녕", "text_lang": "ko", "ref_audio_path": "gpt-sovits/ref/rotom_ko_curious.wav", "prompt_lang": "ko"},
+                        timeout=10.0,
+                    )
+                    assert p_status == 200 and len(p_wav) > 100
+                    assert captured["tts_ref"] == "rotom_ref/rotom_ko_curious.wav"
+                finally:
+                    proxy.stop()
+
                 print(
                     json.dumps(
                         {
@@ -1335,9 +1455,10 @@ def run_selftest() -> int:
                             "range_resume_bytes": len(fake_pkg),
                             "baze_model": captured["baze_model"],
                             "stt_polls": captured["polls"],
-                            "matched_ref": Path(captured["tts_ref"]).name,
+                            "matched_ref": captured["tts_ref"],
                             "baze_app_stt": q2,
                             "baze_app_reply": r2,
+                            "cors_proxy": "OK",
                         },
                         ensure_ascii=False,
                     )
