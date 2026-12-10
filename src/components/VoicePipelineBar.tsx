@@ -6,14 +6,14 @@ export type PipelineMetrics = {
   sttMs: number | null;
   llmMs: number | null;
   ttsMs: number | null;
-  ttsUsed: "gpt-sovits" | "gemini" | "gemini-fallback" | "browser" | null;
+  ttsUsed: "elevenlabs" | "gpt-sovits" | "gemini" | "gemini-fallback" | "browser" | null;
 };
 
 type Props = {
   stage: PipelineStage;
   metrics: PipelineMetrics;
   sttEngine: "server" | "browser";
-  ttsEngine: "gpt-sovits" | "gemini";
+  ttsEngine: "elevenlabs" | "gpt-sovits" | "gemini";
 };
 
 function fmtMs(ms: number | null) {
@@ -27,10 +27,16 @@ export default function VoicePipelineBar({ stage, metrics, sttEngine, ttsEngine 
   const ttsActive = stage === "tts";
 
   const ttsLabel =
-    metrics.ttsUsed === "gpt-sovits"
+    metrics.ttsUsed === "elevenlabs"
+      ? "ElevenLabs"
+      : metrics.ttsUsed === "gpt-sovits"
       ? "GPT-SoVITS"
       : metrics.ttsUsed === "gemini-fallback"
       ? "Gemini (폴백)"
+      : metrics.ttsUsed === "browser"
+      ? "브라우저 음성"
+      : ttsEngine === "elevenlabs"
+      ? "ElevenLabs"
       : ttsEngine === "gpt-sovits"
       ? "GPT-SoVITS"
       : "Gemini TTS";

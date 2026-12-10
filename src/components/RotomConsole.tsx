@@ -24,7 +24,7 @@ type Props = {
   transcribing: boolean;
   voiceEnabled: boolean;
   sttEngine: "server" | "browser";
-  ttsEngine: "gpt-sovits" | "gemini";
+  ttsEngine: "elevenlabs" | "gpt-sovits" | "gemini";
   error: string | null;
 };
 
@@ -86,16 +86,18 @@ export default function RotomConsole({
           <button
             type="button"
             onClick={onOpenVoiceConfig}
-            aria-label="STT 및 GPT-SoVITS 음성 설정"
-            title="음성 엔진 설정 (STT / GPT-SoVITS)"
+            aria-label="음성 설정"
+            title="음성 엔진 설정 (STT / TTS)"
             className={`px-2 py-1 rounded text-[11px] border flex items-center gap-1 cursor-pointer ${
-              ttsEngine === "gpt-sovits"
+              ttsEngine === "elevenlabs"
+                ? "border-violet-400/60 bg-violet-500/15 text-violet-100"
+                : ttsEngine === "gpt-sovits"
                 ? "border-orange-400/60 bg-orange-500/15 text-orange-100"
                 : "border-cyan-400/30 bg-cyan-950/40 text-cyan-200 hover:border-cyan-300"
             }`}
           >
             <Sliders className="w-3 h-3" />
-            <span>{ttsEngine === "gpt-sovits" ? "SoVITS" : "엔진"}</span>
+            <span>{ttsEngine === "elevenlabs" ? "Eleven" : ttsEngine === "gpt-sovits" ? "SoVITS" : "엔진"}</span>
           </button>
           <button
             type="button"

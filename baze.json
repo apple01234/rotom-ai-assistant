@@ -4,5 +4,5 @@
       { "name": "rotom_messages", "label": "로토무 대화 기록" }
     ]
   },
-  "secrets": ["ADMIN_TOKEN", "BAZE_API_KEY"]
+  "secrets": ["ADMIN_TOKEN", "BAZE_API_KEY", "ELEVENLABS_API_KEY"]
 }

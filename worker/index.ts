@@ -20,16 +20,36 @@ type EmotionRef = {
   promptText: string;
 };
 
+type TtsEngine = "elevenlabs" | "gpt-sovits" | "gemini";
+
 type VoiceConfig = {
   personaStyle: PersonaStyle;
   sttEngine: "server" | "browser";
-  ttsEngine: "gpt-sovits" | "gemini";
+  ttsEngine: TtsEngine;
   gptSovitsUrl: string;
   refAudioPath: string;
   promptText: string;
   speedFactor: number;
   fallbackToGemini: boolean;
   emotionRefs: Partial<Record<EmotionKey, EmotionRef>>;
+  elevenVoiceId: string;
+  elevenVoiceName: string;
+  elevenModel: string;
+};
+
+const ELEVEN_API = "https://api.elevenlabs.io";
+const ELEVEN_MODELS = ["eleven_flash_v2_5", "eleven_multilingual_v2", "eleven_v3"] as const;
+const ELEVEN_DEFAULT_MODEL = "eleven_flash_v2_5";
+const ELEVEN_CLONE_NAME = "ROTOM 로토무 (한국어)";
+
+// 감정마다 표현 폭을 다르게: stability가 낮을수록 감정 기복이 크고, style이 높을수록 과장된 말투
+const ELEVEN_MOOD_SETTINGS: Record<string, { stability: number; style: number }> = {
+  happy: { stability: 0.35, style: 0.45 },
+  proud: { stability: 0.35, style: 0.45 },
+  playful: { stability: 0.28, style: 0.6 },
+  curious: { stability: 0.5, style: 0.3 },
+  thinking: { stability: 0.55, style: 0.25 },
+  alert: { stability: 0.4, style: 0.55 },
 };
 
 const PERSONA_GUIDANCE: Record<PersonaStyle, string> = {
@@ -85,13 +105,16 @@ function defaultVoiceConfig(env: Bindings): VoiceConfig {
   return {
     personaStyle: "classic",
     sttEngine: "server",
-    ttsEngine: "gpt-sovits",
+    ttsEngine: "elevenlabs",
     gptSovitsUrl: envUrl || "http://127.0.0.1:9880",
     refAudioPath: clean(env.GPT_SOVITS_REF_AUDIO, 300) || PINNED_ROTOM_REF.refAudioPath,
     promptText: clean(env.GPT_SOVITS_PROMPT_TEXT, 200) || PINNED_ROTOM_REF.promptText,
     speedFactor: 1.05,
     fallbackToGemini: true,
     emotionRefs: { ...PINNED_ROTOM_REF.emotionRefs },
+    elevenVoiceId: "",
+    elevenVoiceName: "",
+    elevenModel: ELEVEN_DEFAULT_MODEL,
   };
 }
 
@@ -118,7 +141,16 @@ function normalizeVoiceConfig(raw: Record<string, unknown>, base: VoiceConfig): 
       ? raw.personaStyle
       : base.personaStyle;
   const sttEngine = raw.sttEngine === "browser" ? "browser" : raw.sttEngine === "server" ? "server" : base.sttEngine;
-  const ttsEngine = raw.ttsEngine === "gpt-sovits" ? "gpt-sovits" : raw.ttsEngine === "gemini" ? "gemini" : base.ttsEngine;
+  const ttsEngine: TtsEngine =
+    raw.ttsEngine === "elevenlabs" || raw.ttsEngine === "gpt-sovits" || raw.ttsEngine === "gemini"
+      ? raw.ttsEngine
+      : base.ttsEngine;
+  const elevenVoiceId =
+    raw.elevenVoiceId !== undefined ? clean(raw.elevenVoiceId, 64).replace(/[^A-Za-z0-9]/g, "") : base.elevenVoiceId;
+  const elevenVoiceName = raw.elevenVoiceName !== undefined ? clean(raw.elevenVoiceName, 80) : base.elevenVoiceName;
+  const elevenModel = (ELEVEN_MODELS as readonly string[]).includes(String(raw.elevenModel))
+    ? String(raw.elevenModel)
+    : base.elevenModel || ELEVEN_DEFAULT_MODEL;
   const gptSovitsUrl = clean(raw.gptSovitsUrl, 300) || base.gptSovitsUrl;
   const refAudioPath = clean(raw.refAudioPath, 300) || base.refAudioPath;
   const promptText = clean(raw.promptText, 200) || base.promptText;
@@ -140,6 +172,9 @@ function normalizeVoiceConfig(raw: Record<string, unknown>, base: VoiceConfig): 
     speedFactor,
     fallbackToGemini,
     emotionRefs,
+    elevenVoiceId,
+    elevenVoiceName,
+    elevenModel,
   };
 }
 
@@ -194,6 +229,8 @@ async function loadVoiceConfig(env: Bindings): Promise<VoiceConfig> {
       .first<{ value: string }>();
     if (!row) return base;
     const parsed = JSON.parse(row.value) as Record<string, unknown>;
+    // ElevenLabs 이전에 저장된 설정은 한 번 ElevenLabs로 옮긴다 (웹에서 바로 말하도록)
+    if (parsed.elevenModel === undefined) parsed.ttsEngine = "elevenlabs";
     return normalizeVoiceConfig(parsed, base);
   } catch {
     return base;
@@ -280,6 +317,127 @@ async function callGptSovits(
   }
 }
 
+async function saveVoiceConfig(env: Bindings, cfg: VoiceConfig) {
+  await ensureRotomTables(env.DB);
+  await env.DB.prepare(
+    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+  )
+    .bind(VOICE_CONFIG_KEY, JSON.stringify(cfg))
+    .run();
+}
+
+class ElevenError extends Error {
+  constructor(public status: number, public code: string, message: string) {
+    super(message);
+  }
+}
+
+// ElevenLabs 오류를 사용자가 할 수 있는 일로 바꿔 말한다 (원문 응답은 로그에만)
+async function elevenError(res: Response, action: string): Promise<ElevenError> {
+  let code = "";
+  let raw = "";
+  try {
+    const data = (await res.json()) as { detail?: { status?: string; message?: string } | unknown };
+    const detail = data.detail as { status?: string; message?: string } | undefined;
+    code = typeof detail?.status === "string" ? detail.status : "";
+    raw = typeof detail?.message === "string" ? detail.message : JSON.stringify(data.detail ?? "").slice(0, 200);
+  } catch {
+    // 본문이 JSON이 아니면 상태 코드만으로 판단
+  }
+  console.error(`[api] elevenlabs ${action} ${res.status} ${code} ${raw.slice(0, 200)}`);
+  const low = `${code} ${raw}`.toLowerCase();
+  let message = "ElevenLabs 요청을 완료하지 못했어요. 잠시 뒤 다시 시도해 주세요.";
+  if (res.status === 401 || low.includes("invalid_api_key") || low.includes("api key")) {
+    message = "ElevenLabs API 키가 올바르지 않아요. 설정 > 환경 변수의 ELEVENLABS_API_KEY를 확인해 주세요.";
+  } else if (low.includes("missing_permissions") || low.includes("permission")) {
+    message = "ElevenLabs 키에 필요한 권한이 없어요. 키를 만들 때 Text to Speech와 Voices 권한을 켜 주세요.";
+  } else if (low.includes("quota") || low.includes("credits") || res.status === 402) {
+    message = "이번 달 ElevenLabs 사용량을 다 썼어요. ElevenLabs 요금제를 확인해 주세요.";
+  } else if (
+    low.includes("can_not_use_instant_voice_cloning") ||
+    low.includes("voice cloning") ||
+    low.includes("subscription") ||
+    low.includes("upgrade")
+  ) {
+    message = "목소리 복제는 ElevenLabs Starter 이상 요금제에서만 돼요. 지금은 기본 목소리를 골라 써 주세요.";
+  } else if (low.includes("voice_limit") || low.includes("maximum amount of custom voices")) {
+    message = "ElevenLabs에 만들 수 있는 목소리 개수를 다 채웠어요. ElevenLabs에서 안 쓰는 목소리를 지운 뒤 다시 시도해 주세요.";
+  } else if (low.includes("voice_not_found") || res.status === 404) {
+    message = "선택한 ElevenLabs 목소리를 찾지 못했어요. 설정에서 목소리를 다시 골라 주세요.";
+  } else if (res.status === 429 || low.includes("too_many")) {
+    message = "ElevenLabs 요청이 몰려 있어요. 잠시 뒤 다시 시도해 주세요.";
+  }
+  return new ElevenError(res.status, code, message);
+}
+
+type ElevenVoice = { voiceId: string; name: string; category: string };
+
+async function listElevenVoices(apiKey: string): Promise<ElevenVoice[]> {
+  const res = await fetch(`${ELEVEN_API}/v1/voices`, { headers: { "xi-api-key": apiKey } });
+  if (!res.ok) throw await elevenError(res, "voices");
+  const data = (await res.json()) as { voices?: Array<{ voice_id?: string; name?: string; category?: string }> };
+  return (data.voices ?? [])
+    .filter(v => typeof v.voice_id === "string" && v.voice_id)
+    .map(v => ({ voiceId: v.voice_id as string, name: v.name ?? "이름 없음", category: v.category ?? "" }));
+}
+
+// 목소리를 아직 고르지 않았으면: 복제한 로토무 목소리 → 직접 만든 목소리 → 기본 목소리 순으로 골라 저장
+async function ensureElevenVoice(env: Bindings, cfg: VoiceConfig): Promise<VoiceConfig> {
+  if (cfg.elevenVoiceId) return cfg;
+  const apiKey = env.ELEVENLABS_API_KEY as string;
+  const voices = await listElevenVoices(apiKey);
+  const pick =
+    voices.find(v => v.name === ELEVEN_CLONE_NAME) ??
+    voices.find(v => v.category === "cloned") ??
+    voices.find(v => v.category === "premade") ??
+    voices[0];
+  if (!pick) throw new ElevenError(404, "no_voice", "ElevenLabs 계정에서 쓸 수 있는 목소리를 찾지 못했어요.");
+  const next = { ...cfg, elevenVoiceId: pick.voiceId, elevenVoiceName: pick.name };
+  await saveVoiceConfig(env, next);
+  return next;
+}
+
+async function callElevenLabs(env: Bindings, cfgIn: VoiceConfig, text: string, mood = "idle"): Promise<{ audio: Uint8Array; cfg: VoiceConfig }> {
+  const apiKey = env.ELEVENLABS_API_KEY;
+  if (!apiKey) throw new ElevenError(503, "no_key", "ElevenLabs 키가 아직 없어요.");
+  const cfg = await ensureElevenVoice(env, cfgIn);
+  const tone = ELEVEN_MOOD_SETTINGS[mood] ?? { stability: 0.45, style: 0.35 };
+  const model = cfg.elevenModel || ELEVEN_DEFAULT_MODEL;
+  const body: Record<string, unknown> = {
+    text,
+    model_id: model,
+    voice_settings: {
+      stability: tone.stability,
+      similarity_boost: 0.85,
+      style: tone.style,
+      use_speaker_boost: true,
+      speed: Math.round(Math.min(1.2, Math.max(0.7, cfg.speedFactor)) * 100) / 100,
+    },
+  };
+  // multilingual_v2는 language_code를 받지 않는다
+  if (model !== "eleven_multilingual_v2") body.language_code = "ko";
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
+  try {
+    const res = await fetch(
+      `${ELEVEN_API}/v1/text-to-speech/${encodeURIComponent(cfg.elevenVoiceId)}?output_format=mp3_44100_128`,
+      {
+        method: "POST",
+        headers: { "xi-api-key": apiKey, "content-type": "application/json", accept: "audio/mpeg" },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      }
+    );
+    if (!res.ok) throw await elevenError(res, "tts");
+    const audio = new Uint8Array(await res.arrayBuffer());
+    if (audio.byteLength < 100) throw new ElevenError(502, "empty", "ElevenLabs가 빈 음성을 돌려줬어요.");
+    return { audio, cfg };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 app.use("*", async (c, next) => {
   await next();
   c.header("cache-control", "no-store");
@@ -298,7 +456,9 @@ app.get("/rotom/status", async c => {
     personaStyle: cfg.personaStyle,
     sttEngine: cfg.sttEngine,
     ttsEngine: cfg.ttsEngine,
-    voiceSynth: cfg.ttsEngine === "gpt-sovits" ? "ROTOM · SOVITS" : "GEMINI · TTS",
+    voiceSynth:
+      cfg.ttsEngine === "elevenlabs" ? "ROTOM · ELEVEN" : cfg.ttsEngine === "gpt-sovits" ? "ROTOM · SOVITS" : "GEMINI · TTS",
+    elevenReady: Boolean(c.env.ELEVENLABS_API_KEY),
     pinnedVoice: {
       name: PINNED_ROTOM_REF.sourceName,
       previewUrl: PINNED_ROTOM_REF.previewUrl,
@@ -325,13 +485,76 @@ app.put("/rotom/voice-config", async c => {
   if (next.ttsEngine === "gpt-sovits" && !isValidHttpUrl(next.gptSovitsUrl)) {
     return bad(c, "GPT-SoVITS 서버 주소는 http:// 또는 https://로 시작해야 해요");
   }
-  await ensureRotomTables(c.env.DB);
-  await c.env.DB.prepare(
-    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
-  )
-    .bind(VOICE_CONFIG_KEY, JSON.stringify(next))
-    .run();
+  await saveVoiceConfig(c.env, next);
   return c.json({ config: next });
+});
+
+app.get("/rotom/elevenlabs/voices", async c => {
+  const apiKey = c.env.ELEVENLABS_API_KEY;
+  if (!apiKey) return c.json({ ready: false, voices: [] });
+  try {
+    const voices = await listElevenVoices(apiKey);
+    const order = (v: ElevenVoice) => (v.name === ELEVEN_CLONE_NAME ? 0 : v.category === "cloned" ? 1 : 2);
+    voices.sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name));
+    return c.json({ ready: true, voices, cloneName: ELEVEN_CLONE_NAME });
+  } catch (err) {
+    const message = err instanceof ElevenError ? err.message : "ElevenLabs 목소리 목록을 불러오지 못했어요.";
+    return c.json({ ready: true, voices: [], error: message }, 502);
+  }
+});
+
+// 브라우저가 보낸 고정 로토무 참조 클립으로 ElevenLabs 즉석 목소리 복제(IVC)를 만들고 바로 기본 목소리로 저장
+app.post("/rotom/elevenlabs/clone", async c => {
+  const apiKey = c.env.ELEVENLABS_API_KEY;
+  if (!apiKey) return c.json({ error: "ElevenLabs 키가 아직 없어요. 설정 > 환경 변수에 ELEVENLABS_API_KEY를 넣어 주세요." }, 503);
+  if (await rateLimited(c, "eleven-clone", 3, 3600)) {
+    return bad(c, "목소리 복제는 한 시간에 세 번까지 할 수 있어요. 잠시 뒤 다시 시도해 주세요.", 429);
+  }
+
+  const form = await c.req.formData().catch(() => null);
+  const files = (form?.getAll("files") ?? []).filter((f): f is File => typeof f !== "string");
+  if (!files.length) return bad(c, "복제할 로토무 음성 파일이 없어요.");
+  if (files.length > 6) return bad(c, "음성 파일은 6개까지 보낼 수 있어요.");
+  const total = files.reduce((sum, f) => sum + f.size, 0);
+  if (total > 10 * 1024 * 1024) return bad(c, "음성 파일이 너무 커요. 합쳐서 10MB 이하로 보내 주세요.");
+
+  const upstreamForm = new FormData();
+  upstreamForm.append("name", ELEVEN_CLONE_NAME);
+  upstreamForm.append("description", "ROTOM SYSTEM 한국어 로토무 고정 목소리 (개인 비서용)");
+  upstreamForm.append("labels", JSON.stringify({ language: "ko" }));
+  for (const f of files) upstreamForm.append("files", f, f.name || "rotom.wav");
+
+  try {
+    const res = await fetch(`${ELEVEN_API}/v1/voices/add`, {
+      method: "POST",
+      headers: { "xi-api-key": apiKey },
+      body: upstreamForm,
+    });
+    if (!res.ok) throw await elevenError(res, "clone");
+    const data = (await res.json()) as { voice_id?: string; requires_verification?: boolean };
+    if (!data.voice_id) return c.json({ error: "ElevenLabs가 목소리 ID를 돌려주지 않았어요." }, 502);
+
+    const current = await loadVoiceConfig(c.env);
+    const next: VoiceConfig = {
+      ...current,
+      ttsEngine: "elevenlabs",
+      elevenVoiceId: data.voice_id,
+      elevenVoiceName: ELEVEN_CLONE_NAME,
+    };
+    await saveVoiceConfig(c.env, next);
+    return c.json({
+      ok: true,
+      config: next,
+      requiresVerification: Boolean(data.requires_verification),
+      message: data.requires_verification
+        ? "목소리를 만들었지만 ElevenLabs에서 본인 확인을 마쳐야 쓸 수 있어요. ElevenLabs 사이트의 Voices 메뉴를 확인해 주세요."
+        : "로토무 목소리를 ElevenLabs에 복제해서 기본 목소리로 저장했어요.",
+    });
+  } catch (err) {
+    const message = err instanceof ElevenError ? err.message : "목소리 복제를 완료하지 못했어요. 다시 시도해 주세요.";
+    if (!(err instanceof ElevenError)) console.error(`[api] elevenlabs clone ${describeError(err)}`);
+    return c.json({ error: message }, 502);
+  }
 });
 
 app.post("/rotom/tts/test", async c => {
@@ -339,6 +562,33 @@ app.post("/rotom/tts/test", async c => {
   const current = await loadVoiceConfig(c.env);
   const cfg = normalizeVoiceConfig(body, current);
   const testMood = clean(body.mood, 20) || "happy";
+
+  if (cfg.ttsEngine === "elevenlabs") {
+    if (!c.env.ELEVENLABS_API_KEY) {
+      return c.json({ ok: false, message: "ElevenLabs 키가 아직 없어요. 설정 > 환경 변수에 ELEVENLABS_API_KEY를 넣어 주세요." });
+    }
+    const started = Date.now();
+    try {
+      const { audio, cfg: used } = await callElevenLabs(c.env, cfg, "안녕하다로토! 음성 연결 테스트다로토!", testMood);
+      const latencyMs = Date.now() - started;
+      let bin = "";
+      for (let i = 0; i < audio.length; i += 0x8000) bin += String.fromCharCode(...audio.subarray(i, i + 0x8000));
+      return c.json({
+        ok: true,
+        latencyMs,
+        bytes: audio.byteLength,
+        voiceId: used.elevenVoiceId,
+        voiceName: used.elevenVoiceName,
+        audioBase64: btoa(bin),
+        message: `ElevenLabs 연결 성공! (${latencyMs}ms · 목소리: ${used.elevenVoiceName || used.elevenVoiceId})`,
+      });
+    } catch (err) {
+      const message = err instanceof ElevenError ? err.message : "ElevenLabs에 연결하지 못했어요. 다시 시도해 주세요.";
+      if (!(err instanceof ElevenError)) console.error(`[api] elevenlabs test ${describeError(err)}`);
+      return c.json({ ok: false, latencyMs: Date.now() - started, message });
+    }
+  }
+
   if (!isValidHttpUrl(cfg.gptSovitsUrl)) {
     return c.json({ ok: false, message: "올바른 http:// 또는 https:// 주소를 입력해 주세요." }, 400);
   }
@@ -636,6 +886,31 @@ app.post("/rotom/tts", async c => {
 
   const cfg = await loadVoiceConfig(c.env);
   let usedFallback = forceGemini;
+
+  // 0. ElevenLabs: 웹에서 바로 되는 로토무 목소리 (PC 프로그램 없이)
+  if (!forceGemini && cfg.ttsEngine === "elevenlabs") {
+    if (await rateLimited(c, "rotom_tts_eleven", 40, 600)) {
+      return bad(c, "음성 합성 요청이 너무 많아요. 잠시 뒤에 다시 시도해 주세요.", 429);
+    }
+    try {
+      const { audio } = await callElevenLabs(c.env, cfg, text, mood);
+      return new Response(audio, {
+        headers: {
+          "content-type": "audio/mpeg",
+          "cache-control": "no-store",
+          "x-rotom-tts-engine": "elevenlabs",
+          "x-rotom-tts-mood": mood,
+        },
+      });
+    } catch (err) {
+      if (!(err instanceof ElevenError)) console.error(`[api] elevenlabs tts ${describeError(err)}`);
+      if (!cfg.fallbackToGemini) {
+        const message = err instanceof ElevenError ? err.message : "ElevenLabs 음성 합성에 실패했어요.";
+        return c.json({ error: message }, 502);
+      }
+      usedFallback = true;
+    }
+  }
 
   // 1. Primary custom Korean Rotom voice via GPT-SoVITS v2 API (emotion-aware reference audio)
   //    (브라우저가 이미 로컬 127.0.0.1 GPT-SoVITS를 시도하고 실패해 forceGemini=true로 넘어온 경우 바로 Gemini로 전환)

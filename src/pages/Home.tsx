@@ -36,7 +36,7 @@ const POKE_LINES = [
 const DEFAULT_VOICE_CONFIG: VoiceConfig = {
   personaStyle: "classic",
   sttEngine: "server",
-  ttsEngine: "gpt-sovits",
+  ttsEngine: "elevenlabs",
   gptSovitsUrl: "http://127.0.0.1:9880",
   refAudioPath: "gpt-sovits/ref/rotom_ko_ref.wav",
   promptText: "자, 얘들아, 이번 포켓 문제는 바로 내가 낼 거다로토! 오늘 이야기에서 나랑 싸우는 상대는 누굴까로토?",
@@ -60,6 +60,9 @@ const DEFAULT_VOICE_CONFIG: VoiceConfig = {
       promptText: "난 잘못한 거 없다로토! 두 번째 시즌 제6화, 인어 목걸이 사건에선",
     },
   },
+  elevenVoiceId: "",
+  elevenVoiceName: "",
+  elevenModel: "eleven_flash_v2_5",
 };
 
 export default function Home() {
@@ -260,8 +263,7 @@ export default function Home() {
       const ttsStart = performance.now();
       try {
         let blob: Blob | null = null;
-        let usedEngine: PipelineMetrics["ttsUsed"] =
-          voiceConfig.ttsEngine === "gpt-sovits" ? "gpt-sovits" : "gemini";
+        let usedEngine: PipelineMetrics["ttsUsed"] = voiceConfig.ttsEngine;
         let localSovitsFailed = false;
 
         // 내 PC 로컬 GPT-SoVITS(127.0.0.1 / localhost)는 브라우저에서 직접 연결 (클라우드에서 127.0.0.1 접근 불가 해결)
@@ -703,6 +705,8 @@ export default function Home() {
 
   const voiceSynthLabel = !voiceEnabled
     ? "VOICE · MUTED"
+    : voiceConfig.ttsEngine === "elevenlabs"
+    ? "ROTOM · ELEVEN"
     : voiceConfig.ttsEngine === "gpt-sovits"
     ? "ROTOM · SOVITS"
     : "GEMINI · TTS";
@@ -727,13 +731,15 @@ export default function Home() {
             type="button"
             onClick={() => setShowVoiceModal(true)}
             className={`px-2.5 py-1.5 rounded border text-xs flex items-center gap-1.5 backdrop-blur-md cursor-pointer ${
-              voiceConfig.ttsEngine === "gpt-sovits"
+              voiceConfig.ttsEngine === "elevenlabs"
+                ? "border-violet-400/60 bg-violet-500/15 text-violet-100"
+                : voiceConfig.ttsEngine === "gpt-sovits"
                 ? "border-orange-400/60 bg-orange-500/15 text-orange-100"
                 : "border-cyan-400/30 bg-[#081220]/75 text-cyan-200 hover:border-cyan-300"
             }`}
           >
             <Sliders className="w-3.5 h-3.5" />
-            <span>GPT-SoVITS 설정</span>
+            <span>음성 설정</span>
           </button>
 
           <button
@@ -851,7 +857,9 @@ export default function Home() {
           onSaved={next => {
             setVoiceConfig(next);
             setSubtitle(
-              next.ttsEngine === "gpt-sovits"
+              next.ttsEngine === "elevenlabs"
+                ? "ElevenLabs 로토무 목소리로 전환했다로토!"
+                : next.ttsEngine === "gpt-sovits"
                 ? "GPT-SoVITS 한국어 로토무 음성 엔진으로 전환했다로토!"
                 : "기본 AI 음성 엔진으로 전환했다로토!"
             );

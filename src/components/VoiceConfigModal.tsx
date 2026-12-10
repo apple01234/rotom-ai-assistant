@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, Loader2, Lock, Play, Radio, Sliders, Square, X } from "lucide-react";
 import { callLocalGptSovits, isLocalSovitsUrl } from "../lib/localSovits";
+import ElevenLabsPanel from "./ElevenLabsPanel";
 
 export type PersonaStyle = "classic" | "tech" | "cute";
 export type EmotionKey = "happy" | "playful" | "curious" | "alert";
@@ -13,13 +14,16 @@ export type EmotionRef = {
 export type VoiceConfig = {
   personaStyle: PersonaStyle;
   sttEngine: "server" | "browser";
-  ttsEngine: "gpt-sovits" | "gemini";
+  ttsEngine: "elevenlabs" | "gpt-sovits" | "gemini";
   gptSovitsUrl: string;
   refAudioPath: string;
   promptText: string;
   speedFactor: number;
   fallbackToGemini: boolean;
   emotionRefs: Partial<Record<EmotionKey, EmotionRef>>;
+  elevenVoiceId: string;
+  elevenVoiceName: string;
+  elevenModel: string;
 };
 
 type Props = {
@@ -197,7 +201,7 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
           <div className="flex items-center gap-2">
             <Sliders className="w-4 h-4 text-cyan-300" />
             <h2 id="voice-config-title" className="text-sm font-semibold text-cyan-100">
-              로토무 말투 &amp; 음성 파이프라인 설정 (STT → GPT-SoVITS)
+              로토무 말투 &amp; 음성 설정
             </h2>
           </div>
           <button
@@ -216,7 +220,7 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-orange-200">
                 <Lock className="w-3.5 h-3.5 shrink-0" />
-                <span>고정 로토무 TTS 목소리 등록됨</span>
+                <span>고정 로토무 목소리 원본</span>
               </div>
               <p className="text-[11px] text-orange-100/80 mt-0.5 truncate">
                 rotom_ko_ref.wav (6.9초 · 32kHz 모노 + 감정별 4종 클립 포함)
@@ -288,7 +292,19 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
           {/* TTS Engine */}
           <div>
             <label className="block text-xs font-semibold text-cyan-200 mb-2">3. 로토무 음성 합성 (TTS)</label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => setDraft(d => ({ ...d, ttsEngine: "elevenlabs" }))}
+                className={`text-left p-2.5 rounded border cursor-pointer ${
+                  draft.ttsEngine === "elevenlabs"
+                    ? "border-violet-300 bg-violet-500/20 text-violet-50"
+                    : "border-cyan-400/20 bg-[#0c1a2e]/70 text-cyan-200/75"
+                }`}
+              >
+                <div className="text-xs font-semibold">ElevenLabs (추천)</div>
+                <div className="text-[11px] text-cyan-200/70 mt-0.5">PC 프로그램 없이 웹에서 바로 로토무 목소리</div>
+              </button>
               <button
                 type="button"
                 onClick={() => setDraft(d => ({ ...d, ttsEngine: "gpt-sovits" }))}
@@ -298,8 +314,8 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
                     : "border-cyan-400/20 bg-[#0c1a2e]/70 text-cyan-200/75"
                 }`}
               >
-                <div className="text-xs font-semibold">GPT-SoVITS (한국어 로토무)</div>
-                <div className="text-[11px] text-cyan-200/70 mt-0.5">학습한 한국어 로토무 모델 + 감정별 참조 음성</div>
+                <div className="text-xs font-semibold">GPT-SoVITS (내 PC)</div>
+                <div className="text-[11px] text-cyan-200/70 mt-0.5">Windows 실행기를 켜 둔 PC에서만 동작</div>
               </button>
               <button
                 type="button"
@@ -316,7 +332,12 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
             </div>
           </div>
 
+          {draft.ttsEngine === "elevenlabs" && (
+            <ElevenLabsPanel draft={draft} setDraft={setDraft} onConfigSaved={onSaved} />
+          )}
+
           {/* GPT-SoVITS Settings */}
+          {draft.ttsEngine === "gpt-sovits" && (
           <div className="rounded-md border border-cyan-400/25 bg-[#0b182a]/80 p-3.5 space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-orange-300">GPT-SoVITS v2 연결 정보</span>
@@ -464,6 +485,7 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
               </div>
             )}
           </div>
+          )}
 
           {error && (
             <div role="alert" className="p-2.5 rounded border border-rose-400/50 bg-rose-950/60 text-rose-100 text-xs">
