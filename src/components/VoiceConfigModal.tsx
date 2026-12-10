@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, Loader2, Lock, Play, Radio, Sliders, Square, X } from "lucide-react";
+import { callLocalGptSovits, isLocalSovitsUrl } from "../lib/localSovits";
 
 export type PersonaStyle = "classic" | "tech" | "cute";
 export type EmotionKey = "happy" | "playful" | "curious" | "alert";
@@ -115,6 +116,33 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
     setTestResult(null);
     setError(null);
     try {
+      if (isLocalSovitsUrl(draft.gptSovitsUrl)) {
+        const started = performance.now();
+        try {
+          const blob = await callLocalGptSovits(draft, "안녕하다로토! 음성 연결 테스트다로토!", "happy", 15000);
+          const ms = Math.round(performance.now() - started);
+          const url = URL.createObjectURL(blob);
+          const audio = new Audio(url);
+          audio.onended = () => URL.revokeObjectURL(url);
+          audio.play().catch(() => URL.revokeObjectURL(url));
+          setTestResult({
+            ok: true,
+            message: `내 PC의 GPT-SoVITS 연결 성공! (${ms}ms · ${(blob.size / 1024).toFixed(1)} KB WAV)`,
+          });
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : "";
+          const looksLikeOffline =
+            !reason || reason.includes("Failed to fetch") || reason.includes("NetworkError") || reason.includes("abort");
+          setTestResult({
+            ok: false,
+            message: looksLikeOffline
+              ? `내 PC의 GPT-SoVITS(${draft.gptSovitsUrl})에 연결하지 못했어요. Windows에서 최신 RotomLauncher.exe를 실행한 뒤 다시 테스트해 주세요.`
+              : `GPT-SoVITS 응답 오류: ${reason}`,
+          });
+        }
+        return;
+      }
+
       const res = await fetch("/api/rotom/tts/test", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -315,6 +343,11 @@ export default function VoiceConfigModal({ config, onClose, onSaved }: Props) {
                 placeholder="http://127.0.0.1:9880 또는 https://터널주소"
                 className="w-full !min-h-[38px] px-3 py-1.5 text-xs !bg-[#060e1a] !border-cyan-400/30 !text-cyan-50"
               />
+              {isLocalSovitsUrl(draft.gptSovitsUrl) && (
+                <p className="text-[11px] text-cyan-200/75 mt-1 leading-relaxed">
+                  내 PC 주소는 브라우저에서 직접 연결돼요. Windows에서 최신 RotomLauncher.exe를 켜 둔 상태여야 해요.
+                </p>
+              )}
             </div>
 
             <div>
