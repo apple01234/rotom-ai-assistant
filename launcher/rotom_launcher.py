@@ -475,8 +475,10 @@ def run_gui() -> int:
         sovits_core_var = tk.StringVar(value=f"GPT-SoVITS · :{cfg['port']} ONLINE")
 
         def refresh_diag_labels() -> None:
-            if cfg.get("baze_mode") == "app":
-                ai_core_var.set("BAZE APP · 연결됨" if cfg.get("baze_app_url") else "BAZE APP · 주소 설정 필요")
+            if cfg.get("baze_mode", "app") == "app":
+                url = (cfg.get("baze_app_url") or core.DEFAULT_BAZE_APP_URL).strip()
+                host_only = url.replace("https://", "").replace("http://", "").rstrip("/")
+                ai_core_var.set(f"BAZE APP · {host_only}" if host_only else "BAZE APP · 주소 설정 필요")
             else:
                 has_key = bool(cfg.get("baze_api_base") and cfg.get("baze_api_key"))
                 ai_core_var.set(f"BAZE AI · {cfg.get('baze_model', 'gpt-6-luna')}" if has_key else "BAZE AI · 키 입력 필요")
@@ -1019,9 +1021,19 @@ def run_gui() -> int:
                 font=(font_kr, 11, "bold"),
             ).pack(anchor="w", pady=(0, 8))
 
-            mode_var = tk.StringVar(value=cfg.get("baze_mode", "direct"))
+            mode_var = tk.StringVar(value=cfg.get("baze_mode", "app"))
             m_row = tk.Frame(wrap, bg="#081426")
             m_row.pack(fill="x", pady=(0, 8))
+            tk.Radiobutton(
+                m_row,
+                text="배포된 BAZE 앱 연결 (기본 · 키 입력 불필요)",
+                value="app",
+                variable=mode_var,
+                bg="#081426",
+                fg="#fed7aa",
+                selectcolor="#050d18",
+                font=(font_kr, 9, "bold"),
+            ).pack(side="left", padx=(0, 14))
             tk.Radiobutton(
                 m_row,
                 text="BAZE AI API 직접 연결",
@@ -1031,22 +1043,12 @@ def run_gui() -> int:
                 fg="#e0f2fe",
                 selectcolor="#050d18",
                 font=(font_kr, 9, "bold"),
-            ).pack(side="left", padx=(0, 14))
-            tk.Radiobutton(
-                m_row,
-                text="배포된 BAZE 앱 주소 연결 (키 입력 불필요)",
-                value="app",
-                variable=mode_var,
-                bg="#081426",
-                fg="#fed7aa",
-                selectcolor="#050d18",
-                font=(font_kr, 9, "bold"),
             ).pack(side="left")
 
             base_var = tk.StringVar(value=cfg.get("baze_api_base", ""))
             key_var = tk.StringVar(value=cfg.get("baze_api_key", ""))
             model_var = tk.StringVar(value=cfg.get("baze_model", "gpt-6-luna"))
-            app_url_var = tk.StringVar(value=cfg.get("baze_app_url", ""))
+            app_url_var = tk.StringVar(value=cfg.get("baze_app_url") or core.DEFAULT_BAZE_APP_URL)
             stt_var = tk.StringVar(value=cfg.get("stt_mode", "baze"))
 
             def add_field(lbl: str, var: tk.StringVar, show: str = "") -> None:
@@ -1206,6 +1208,14 @@ def run_selftest() -> int:
                 self.wfile.write(fake_pkg)
                 return
 
+            if self.path == "/api/rotom/status":
+                body = json.dumps({"online": True, "aiReady": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             if "/audio/transcriptions/op-123/" in self.path:
                 captured["polls"] += 1
                 payload = {"status": "completed", "text": "로토무 BAZE AI 연결 확인해 줘"}
@@ -1234,6 +1244,13 @@ def run_selftest() -> int:
                 captured["baze_model"] = json.loads(raw.decode("utf-8")).get("model")
                 resp = {"choices": [{"message": {"content": "[CURIOUS] 찌릿! BAZE AI랑 완벽하게 연결됐다로토!"}}]}
                 body = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/api/rotom/stt":
+                body = json.dumps({"text": "앱 모드 음성 인식 성공"}, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -1300,8 +1317,13 @@ def run_selftest() -> int:
                 wav_out = ctrl.synthesize(cfg, reply, mood)
                 assert wav_out.exists() and captured["tts_ref"].endswith("rotom_ko_curious.wav")
 
-                # 3. Test BAZE App URL SSE mode
+                # 3. Test BAZE App URL mode (status + STT + SSE chat) & default URL
+                assert core.DEFAULT_BAZE_APP_URL == "https://rotomoo.baze.cloud"
                 cfg["baze_mode"] = "app"
+                st = core.check_baze_app_status(cfg["baze_app_url"])
+                assert st.get("online") and st.get("aiReady")
+                q2 = ctrl.transcribe_audio_baze(cfg, ref_dir / "rotom_ko_happy.wav")
+                assert q2 == "앱 모드 음성 인식 성공"
                 m2, r2 = ctrl.ask_rotom_baze(cfg, "안녕")
                 assert m2 == "happy" and "BAZE 앱 모드" in r2
 
@@ -1309,10 +1331,12 @@ def run_selftest() -> int:
                     json.dumps(
                         {
                             "selftest": "PASS",
+                            "default_app_url": core.DEFAULT_BAZE_APP_URL,
                             "range_resume_bytes": len(fake_pkg),
                             "baze_model": captured["baze_model"],
                             "stt_polls": captured["polls"],
                             "matched_ref": Path(captured["tts_ref"]).name,
+                            "baze_app_stt": q2,
                             "baze_app_reply": r2,
                         },
                         ensure_ascii=False,

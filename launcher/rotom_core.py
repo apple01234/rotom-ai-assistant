@@ -21,6 +21,8 @@ IS_WINDOWS = os.name == "nt"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9880
+DEFAULT_BAZE_APP_URL = "https://rotomoo.baze.cloud"
+HTTP_USER_AGENT = "RotomSystemLauncher/2.0"
 
 # RVC-Boss/GPT-SoVITS 공식 Windows 통합 팩 (runtime/python.exe + 사전학습 모델 포함)
 GPT_SOVITS_WIN_PKG_URL = (
@@ -310,15 +312,18 @@ def load_or_init_config(project_root: Path | None, ref_dir: Path) -> dict:
         for key in ("happy", "curious", "playful", "alert")
     }
 
-    # BAZE AI 연결 기본값 (로컬 LLM 미사용)
-    baze_mode = cfg.get("baze_mode", "direct")
-    if baze_mode not in ("direct", "app"):
-        baze_mode = "direct"
-
+    # BAZE AI 연결 기본값 (배포된 ROTOM SYSTEM 앱에 자동 연결 · 로컬 LLM 미사용)
     baze_base = cfg.get("baze_api_base") or os.environ.get("BAZE_API_BASE", "")
     baze_key = cfg.get("baze_api_key") or os.environ.get("BAZE_API_KEY", "")
     baze_model = cfg.get("baze_model") or "gpt-6-luna"
-    baze_app_url = cfg.get("baze_app_url", "")
+    baze_app_url = (cfg.get("baze_app_url") or "").strip() or DEFAULT_BAZE_APP_URL
+
+    baze_mode = cfg.get("baze_mode", "app")
+    if baze_mode not in ("direct", "app"):
+        baze_mode = "app"
+    # 이전 버전 기본값(direct + 키 미입력)은 게시된 앱 연결로 자동 전환
+    if baze_mode == "direct" and (not baze_base or not baze_key):
+        baze_mode = "app"
 
     merged = {
         "gpt_sovits_dir": detected_dir,
@@ -348,7 +353,10 @@ def load_or_init_config(project_root: Path | None, ref_dir: Path) -> dict:
 
 
 def http_get(url: str, headers: dict[str, str] | None = None, timeout: float = 15.0) -> tuple[int, bytes]:
-    req = urllib.request.Request(url, method="GET", headers=headers or {})
+    req_headers = {"User-Agent": HTTP_USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, method="GET", headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.status, resp.read()
 
@@ -360,7 +368,10 @@ def http_post_json(
     timeout: float = 60.0,
 ) -> tuple[int, bytes]:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req_headers = {"Content-Type": "application/json; charset=utf-8"}
+    req_headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": HTTP_USER_AGENT,
+    }
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=data, method="POST", headers=req_headers)
@@ -394,12 +405,36 @@ def http_post_multipart(
     chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
     body = b"".join(chunks)
 
-    req_headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    req_headers = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "User-Agent": HTTP_USER_AGENT,
+    }
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=body, method="POST", headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.status, resp.read()
+
+
+def _extract_http_error_message(exc: urllib.error.HTTPError, fallback: str) -> str:
+    try:
+        raw = exc.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and parsed.get("error"):
+            return str(parsed["error"])
+    except Exception:
+        pass
+    return fallback
+
+
+def check_baze_app_status(app_url: str) -> dict:
+    base = (app_url or "").strip().rstrip("/")
+    if not base:
+        raise RuntimeError("BAZE 앱 주소를 입력해 주세요.")
+    status, body = http_get(f"{base}/api/rotom/status", timeout=10.0)
+    if status >= 400:
+        raise RuntimeError("BAZE 앱 상태 확인에 실패했어요.")
+    return json.loads(body.decode("utf-8", errors="replace"))
 
 
 def is_http_alive(base_url: str) -> bool:
@@ -807,18 +842,25 @@ class RotomServiceController:
 
     def transcribe_audio_baze(self, cfg: dict, wav_path: Path) -> str:
         """BAZE AI API(stt-async-v6) 또는 BAZE 배포 앱(/api/rotom/stt)으로 한국어 음성 인식."""
-        mode = cfg.get("baze_mode", "direct")
+        mode = cfg.get("baze_mode", "app")
         if mode == "app":
-            app_url = (cfg.get("baze_app_url") or "").strip().rstrip("/")
+            app_url = (cfg.get("baze_app_url") or DEFAULT_BAZE_APP_URL).strip().rstrip("/")
             if not app_url:
                 raise RuntimeError("⚙ BAZE AI 설정에서 BAZE 앱 주소를 먼저 입력해 주세요.")
-            status, body = http_post_multipart(
-                f"{app_url}/api/rotom/stt",
-                fields={},
-                file_field="audio",
-                file_path=wav_path,
-                timeout=60.0,
-            )
+            try:
+                status, body = http_post_multipart(
+                    f"{app_url}/api/rotom/stt",
+                    fields={},
+                    file_field="audio",
+                    file_path=wav_path,
+                    timeout=60.0,
+                )
+            except urllib.error.HTTPError as e:
+                raise RuntimeError(
+                    _extract_http_error_message(e, "음성 인식 요청을 완료하지 못했어요. 잠시 뒤 다시 시도해 주세요.")
+                ) from e
+            except Exception as e:
+                raise RuntimeError("BAZE 앱에 연결하지 못했어요. 인터넷 연결과 앱 주소를 확인해 주세요.") from e
             data = json.loads(body.decode("utf-8", errors="replace"))
             if status >= 400 or not data.get("text"):
                 raise RuntimeError(data.get("error") or "음성을 텍스트로 바꾸지 못했어요.")
@@ -872,12 +914,19 @@ class RotomServiceController:
 
     def ask_rotom_baze(self, cfg: dict, user_message: str) -> tuple[str, str]:
         """BAZE AI API(직접 연결 또는 BAZE 앱 연결)로 로토무 답변과 감정을 받아온다."""
-        mode = cfg.get("baze_mode", "direct")
+        mode = cfg.get("baze_mode", "app")
         if mode == "app":
-            app_url = (cfg.get("baze_app_url") or "").strip().rstrip("/")
+            app_url = (cfg.get("baze_app_url") or DEFAULT_BAZE_APP_URL).strip().rstrip("/")
             if not app_url:
                 raise RuntimeError("⚙ BAZE AI 설정에서 BAZE 앱 주소를 먼저 입력해 주세요.")
-            status, body = http_post_json(f"{app_url}/api/rotom/chat", {"message": user_message}, timeout=60.0)
+            try:
+                status, body = http_post_json(f"{app_url}/api/rotom/chat", {"message": user_message}, timeout=60.0)
+            except urllib.error.HTTPError as e:
+                raise RuntimeError(
+                    _extract_http_error_message(e, "BAZE 앱과 통신하지 못했어요. 잠시 뒤 다시 시도해 주세요.")
+                ) from e
+            except Exception as e:
+                raise RuntimeError("BAZE 앱에 연결하지 못했어요. 인터넷 연결과 앱 주소를 확인해 주세요.") from e
             if status >= 400:
                 raise RuntimeError("BAZE 앱과 통신하지 못했어요. 앱 주소를 확인해 주세요.")
             mood = "happy"
