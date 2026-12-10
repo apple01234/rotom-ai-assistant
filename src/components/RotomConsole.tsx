@@ -220,6 +220,7 @@ export default function RotomConsole({
           <input
             ref={fileRef}
             type="file"
+            aria-label="음성 파일 업로드"
             accept="audio/*,.wav,.mp3,.webm,.m4a,.ogg"
             className="hidden"
             onChange={e => {
